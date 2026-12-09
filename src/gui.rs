@@ -406,7 +406,7 @@ impl eframe::App for Gui {
                 let slow_arc = Arc::clone(&self.mon.slow);
                 let slow = slow_arc.lock().unwrap();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.view {
-                    View::Overview => {}
+                    View::Overview => self.overview(ui, &slow),
                     View::Apps => {}
                     View::Processes => {}
                     View::Power => {}
@@ -476,6 +476,164 @@ impl Gui {
     }
 
     // ------------------------------------------------------------ overview
+
+    fn overview(&mut self, ui: &mut Ui, slow: &Slow) {
+        self.header(ui, "Overview", false);
+        let s = &self.mon.snap;
+        let ins = monitor::insights(s, slow, &self.mon.hist);
+        card(ui, "WHAT NEEDS ATTENTION", |ui| {
+            if ins.is_empty() {
+                ui.label(RichText::new("● All normal").color(GREEN));
+            }
+            for (l, t) in &ins {
+                let c = match l {
+                    Level::Bad => RED,
+                    Level::Warn => YELLOW,
+                    Level::Info => BLUE,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("●").color(c));
+                    ui.label(t);
+                });
+            }
+        });
+        ui.add_space(10.0);
+
+        let hist = &self.mon.hist;
+        ui.columns(3, |c| {
+            card(&mut c[0], "CPU", |ui| {
+                ui.horizontal(|ui| {
+                    big(ui, format!("{:.0}%", s.cpu), heat(s.cpu as f64));
+                    muted(ui, format!("load {:.1} {:.1} {:.1}", s.load[0], s.load[1], s.load[2]));
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let n = s.cores.len().max(1) as f32;
+                    let w = ((ui.available_width() - 4.0 * (n - 1.0)) / n).floor().max(2.0);
+                    for u in &s.cores {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(r, CornerRadius::same(3), Color32::from_rgb(40, 44, 56));
+                        let h = r.height() * (*u / 100.0).clamp(0.0, 1.0);
+                        p.rect_filled(egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - h), r.max), CornerRadius::same(3), heat(*u as f64));
+                    }
+                });
+                graph(ui, "cpu", &[(&hist.cpu, ACCENT, 1.0)], 90.0, Some(100.0), "%");
+            });
+            card(&mut c[1], "MEMORY", |ui| {
+                let pct = s.mem_used as f64 * 100.0 / s.mem_total.max(1) as f64;
+                ui.horizontal(|ui| {
+                    big(ui, gb(s.mem_used), heat(pct));
+                    let (t, col) = match slow.pressure {
+                        4 => ("pressure critical", RED),
+                        2 => ("pressure high", YELLOW),
+                        1 => ("pressure normal", GREEN),
+                        _ => ("", MUTED),
+                    };
+                    ui.vertical(|ui| {
+                        muted(ui, format!("of {}", gb(s.mem_total)));
+                        ui.label(RichText::new(t).color(col));
+                    });
+                });
+                if let Some(v) = &slow.vm {
+                    stacked(ui, &[(v.app, ACCENT), (v.wired, YELLOW), (v.compressed, PURPLE), (v.cached, MUTED)], s.mem_total, 10.0);
+                    legend(ui, &[("Apps", v.app, ACCENT), ("Wired", v.wired, YELLOW), ("Compressed", v.compressed, PURPLE), ("Swap", s.swap_used, RED)]);
+                }
+                graph(ui, "mem", &[(&hist.mem, PURPLE, 1.0)], 62.0, Some(100.0), "%");
+            });
+            card(&mut c[2], "BATTERY", |ui| match &slow.battery {
+                Some(b) => {
+                    let col = if b.percent < 20 { RED } else if b.percent < 40 { YELLOW } else { GREEN };
+                    ui.horizontal(|ui| {
+                        big(ui, format!("{}%", b.percent), col);
+                        ui.vertical(|ui| {
+                            let (t, c) = battery_state(b);
+                            ui.label(RichText::new(t).color(c));
+                            if let Some(m) = b.to_empty {
+                                muted(ui, format!("{} left", dur(m as u64 * 60)));
+                            } else if let Some(m) = b.to_full {
+                                muted(ui, format!("full in {}", dur(m as u64 * 60)));
+                            }
+                        });
+                    });
+                    meter(ui, b.percent as f64 / 100.0, col, 10.0);
+                    muted(ui, format!("health {}  ·  {} cycles{}", b.health.map_or("?".into(), |h| format!("{h}%")), b.cycles, b.adapter_w.map_or(String::new(), |w| format!("  ·  {w} W charger"))));
+                    graph(ui, "drain", &[(&hist.drain, YELLOW, 0.1)], 62.0, None, "W");
+                }
+                None => muted(ui, "No battery data yet"),
+            });
+        });
+        ui.add_space(10.0);
+        ui.columns(3, |c| {
+            card(&mut c[0], "NETWORK", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("↓ {}", rate(s.net_in))).size(18.0).color(GREEN));
+                    ui.label(RichText::new(format!("↑ {}", rate(s.net_out))).size(18.0).color(PURPLE));
+                });
+                graph(ui, "net", &[(&hist.net_in, GREEN, 1.0), (&hist.net_out, PURPLE, 1.0)], 80.0, None, "B/s");
+            });
+            card(&mut c[1], "DISK", |ui| {
+                if let Some(d) = &slow.disk {
+                    let pct = d.used as f64 * 100.0 / d.total.max(1) as f64;
+                    let col = if d.avail < 30 << 30 { RED } else if d.avail < 60 << 30 { YELLOW } else { GREEN };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{} free", gb(d.avail))).size(18.0).color(col));
+                        muted(ui, format!("of {} · {pct:.0}% full", gb(d.total)));
+                    });
+                    meter(ui, pct / 100.0, col, 8.0);
+                }
+                muted(ui, format!("read {}   write {}", rate(s.read), rate(s.write)));
+                graph(ui, "disk", &[(&hist.read, GREEN, 1.0), (&hist.write, BLUE, 1.0)], 62.0, None, "B/s");
+            });
+            card(&mut c[2], "DOCKER", |ui| match slow.docker.as_ref() {
+                Some(d) if d.running => {
+                    let vm = s.apps.iter().find(|a| a.name.starts_with("Virtual machines"));
+                    let cores = vm.map_or(0.0, |v| v.cpu / 100.0);
+                    big(ui, format!("{cores:.1} cores"), heat(cores as f64 * 25.0));
+                    muted(ui, format!("{} running container(s)", d.containers.len()));
+                    muted(ui, format!("VM limit {} CPUs, {}", d.vm_cpus.map_or("?".into(), |c| c.to_string()), d.vm_mem.map_or("?".into(), gb)));
+                    for c in d.containers.iter().take(3) {
+                        ui.label(format!("{}  {:.0}%", c.name, c.cpu));
+                    }
+                }
+                Some(_) => muted(ui, "Docker is not running"),
+                None => muted(ui, "Checking…"),
+            });
+        });
+        ui.add_space(10.0);
+
+        let apps = s.apps.clone();
+        let mut go: Option<String> = None;
+        ui.columns(3, |c| {
+            for (i, (title, key)) in [("TOP CPU", Sort::Cpu), ("TOP MEMORY", Sort::Mem), ("TOP ENERGY", Sort::Energy)].into_iter().enumerate() {
+                card(&mut c[i], title, |ui| {
+                    let list = sorted_apps(&apps, key, "");
+                    let max = list.first().map_or(1.0, |a| sort_key_app(a, key)).max(0.001);
+                    for a in list.iter().filter(|a| sort_key_app(a, key) > 0.0).take(8) {
+                        let v = sort_key_app(a, key);
+                        let txt = match key {
+                            Sort::Cpu => format!("{v:.0}%"),
+                            Sort::Mem => gb(a.mem),
+                            _ => format!("{v:.1}"),
+                        };
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Label::new(&a.name).truncate().sense(egui::Sense::click())).on_hover_text("Show its processes").clicked() {
+                                go = Some(a.name.clone());
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(txt).strong());
+                            });
+                        });
+                        meter(ui, v / max, [ACCENT, PURPLE, YELLOW][i], 4.0);
+                    }
+                });
+            }
+        });
+        if let Some(name) = go {
+            self.filter = name;
+            self.set_view(View::Processes);
+        }
+    }
 
     // ------------------------------------------------------------ tables
 
