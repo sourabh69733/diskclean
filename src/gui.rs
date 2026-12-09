@@ -3,7 +3,8 @@
 mod explore;
 mod images;
 
-use crate::fmt::size;
+use crate::fmt::{dur, gb, rate, size};
+use crate::view::{self, Heat, Row as _, Sort};
 use crate::monitor::{self, App, Level, Monitor, Proc, Slow};
 use crate::sys;
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
@@ -49,18 +50,6 @@ const VIEWS: [(View, &str, &str); 8] = [
     (View::Disk, "▤", "Disk"),
 ];
 
-#[derive(Clone, Copy, PartialEq)]
-enum Sort {
-    Name,
-    Count,
-    Cpu,
-    Mem,
-    Energy,
-    Read,
-    Write,
-    NetIn,
-    NetOut,
-}
 
 /// A `diskclean` command run from a button, with its output.
 struct Job {
@@ -187,37 +176,10 @@ fn theme(ctx: &egui::Context) {
 // ---------------------------------------------------------------- helpers
 
 fn heat(p: f64) -> Color32 {
-    if p >= 80.0 {
-        RED
-    } else if p >= 50.0 {
-        YELLOW
-    } else {
-        GREEN
-    }
-}
-
-fn gb(b: u64) -> String {
-    format!("{:.1} GB", b as f64 / (1u64 << 30) as f64)
-}
-
-fn rate(b: u64) -> String {
-    if b == 0 {
-        "·".into()
-    } else {
-        format!("{}/s", size(b))
-    }
-}
-
-fn dur(secs: u64) -> String {
-    let (d, h, m) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60);
-    if d > 0 {
-        format!("{d}d {h}h")
-    } else if h > 0 {
-        format!("{h}h {m:02}m")
-    } else if m > 0 {
-        format!("{m}m")
-    } else {
-        format!("{secs}s")
+    match view::heat(p) {
+        Heat::High => RED,
+        Heat::Mid => YELLOW,
+        Heat::Low => GREEN,
     }
 }
 
@@ -370,47 +332,6 @@ fn legend(ui: &mut Ui, items: &[(&str, u64, Color32)]) {
             }
         }
     });
-}
-
-fn sort_key_app(a: &App, s: Sort) -> f64 {
-    match s {
-        Sort::Name => 0.0,
-        Sort::Count => a.procs as f64,
-        Sort::Cpu => a.cpu as f64,
-        Sort::Mem => a.mem as f64,
-        Sort::Energy => a.energy as f64,
-        Sort::Read => a.read as f64,
-        Sort::Write => a.write as f64,
-        Sort::NetIn => a.net_in as f64,
-        Sort::NetOut => a.net_out as f64,
-    }
-}
-
-fn sort_key_proc(p: &Proc, s: Sort) -> f64 {
-    match s {
-        Sort::Name => 0.0,
-        Sort::Count => p.pid as f64,
-        Sort::Cpu => p.cpu as f64,
-        Sort::Mem => p.mem as f64,
-        Sort::Energy => p.energy as f64,
-        Sort::Read => p.read as f64,
-        Sort::Write => p.write as f64,
-        Sort::NetIn => p.net_in as f64,
-        Sort::NetOut => p.net_out as f64,
-    }
-}
-
-fn sorted_apps(apps: &[App], s: Sort, filter: &str) -> Vec<App> {
-    let f = filter.to_lowercase();
-    let mut v: Vec<App> = apps.iter().filter(|a| f.is_empty() || a.name.to_lowercase().contains(&f)).cloned().collect();
-    v.sort_by(|a, b| {
-        if s == Sort::Name {
-            a.name.to_lowercase().cmp(&b.name.to_lowercase())
-        } else {
-            sort_key_app(b, s).total_cmp(&sort_key_app(a, s)).then_with(|| a.name.cmp(&b.name))
-        }
-    });
-    v
 }
 
 fn save_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<()> {
@@ -678,10 +599,10 @@ impl Gui {
         ui.columns(3, |c| {
             for (i, (title, key)) in [("TOP CPU", Sort::Cpu), ("TOP MEMORY", Sort::Mem), ("TOP ENERGY", Sort::Energy)].into_iter().enumerate() {
                 card(&mut c[i], title, |ui| {
-                    let list = sorted_apps(&apps, key, "");
-                    let max = list.first().map_or(1.0, |a| sort_key_app(a, key)).max(0.001);
-                    for a in list.iter().filter(|a| sort_key_app(a, key) > 0.0).take(8) {
-                        let v = sort_key_app(a, key);
+                    let list = view::sorted(&apps, key, "");
+                    let max = list.first().map_or(1.0, |a| a.key(key)).max(0.001);
+                    for a in list.iter().filter(|a| a.key(key) > 0.0).take(8) {
+                        let v = a.key(key);
                         let txt = match key {
                             Sort::Cpu => format!("{v:.0}%"),
                             Sort::Mem => gb(a.mem),
@@ -757,7 +678,7 @@ impl Gui {
             });
             card(&mut c[1], "MEMORY", |ui| {
                 big(ui, format!("{:.0}% avg", sum.mem_avg_pct), heat(sum.mem_avg_pct as f64));
-                muted(ui, format!("swap up to {}{}", past::gb(sum.swap_max), if sum.pressure_high > 0 { format!(" · pressure high {}", span(sum.pressure_high)) } else { String::new() }));
+                muted(ui, format!("swap up to {}{}", gb(sum.swap_max), if sum.pressure_high > 0 { format!(" · pressure high {}", span(sum.pressure_high)) } else { String::new() }));
             });
             card(&mut c[2], "BATTERY", |ui| {
                 if sum.on_battery > 0 {
@@ -770,9 +691,9 @@ impl Gui {
             });
             card(&mut c[3], "DISK FREE", |ui| {
                 let d = sum.disk_last as i64 - sum.disk_first as i64;
-                let (t, col) = if d < 0 { (format!("-{}", past::gb(d.unsigned_abs())), RED) } else { (format!("+{}", past::gb(d as u64)), GREEN) };
+                let (t, col) = if d < 0 { (format!("-{}", gb(d.unsigned_abs())), RED) } else { (format!("+{}", gb(d as u64)), GREEN) };
                 big(ui, t, col);
-                muted(ui, format!("{} -> {}", past::gb(sum.disk_first), past::gb(sum.disk_last)));
+                muted(ui, format!("{} -> {}", gb(sum.disk_first), gb(sum.disk_last)));
             });
         });
         ui.add_space(10.0);
@@ -857,7 +778,7 @@ impl Gui {
 
     fn apps(&mut self, ui: &mut Ui) {
         self.header(ui, "Apps", true);
-        let list = sorted_apps(&self.mon.snap.apps, self.sort, &self.filter);
+        let list = view::sorted(&self.mon.snap.apps, self.sort, &self.filter);
         let total_mem = self.mon.snap.mem_total.max(1) as f64;
         let mut go = None;
         let mut quit = None;
@@ -919,23 +840,8 @@ impl Gui {
 
     fn procs(&mut self, ui: &mut Ui) {
         self.header(ui, "Processes", true);
-        let f = self.filter.to_lowercase();
         let s = self.sort;
-        let mut list: Vec<Proc> = self
-            .mon
-            .snap
-            .procs
-            .iter()
-            .filter(|p| f.is_empty() || p.name.to_lowercase().contains(&f) || p.app.to_lowercase().contains(&f))
-            .cloned()
-            .collect();
-        list.sort_by(|a, b| {
-            if s == Sort::Name {
-                a.name.to_lowercase().cmp(&b.name.to_lowercase())
-            } else {
-                sort_key_proc(b, s).total_cmp(&sort_key_proc(a, s)).then_with(|| a.pid.cmp(&b.pid))
-            }
-        });
+        let list: Vec<Proc> = view::sorted(&self.mon.snap.procs, s, &self.filter);
         let uptime = self.mon.snap.uptime;
         let mut quit = None;
         card(ui, &format!("{} PROCESSES", list.len()), |ui| {
@@ -1005,7 +911,7 @@ impl Gui {
     fn power(&mut self, ui: &mut Ui, slow: &Slow) {
         self.header(ui, "Power and battery", false);
         let hist = &self.mon.hist;
-        let apps = sorted_apps(&self.mon.snap.apps, Sort::Energy, "");
+        let apps = view::sorted(&self.mon.snap.apps, Sort::Energy, "");
         ui.columns(2, |c| {
             card(&mut c[0], "BATTERY", |ui| match &slow.battery {
                 Some(b) => {
@@ -1120,7 +1026,7 @@ impl Gui {
             graph(ui, "net2", &[(&hist.net_in, GREEN, 1.0), (&hist.net_out, PURPLE, 1.0)], 180.0, None, "B/s");
         });
         ui.add_space(10.0);
-        let mut list = sorted_apps(&s.apps, self.sort, &self.filter);
+        let mut list = view::sorted(&s.apps, self.sort, &self.filter);
         list.retain(|a| a.net_in + a.net_out > 0);
         card(ui, "NETWORK BY APP (updates every 5 s)", |ui| {
             if list.is_empty() {

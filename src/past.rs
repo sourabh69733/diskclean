@@ -162,10 +162,6 @@ pub fn summarize(all: &[Sample], alerts: Vec<Alert>, hours: i64) -> Summary {
     out
 }
 
-pub fn gb(b: u64) -> String {
-    format!("{:.1} GB", b as f64 / (1u64 << 30) as f64)
-}
-
 /// Core-seconds as "2.4 core-hours" or "35 core-min".
 pub fn core_time(cs: f64) -> String {
     if cs >= 3600.0 {

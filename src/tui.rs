@@ -1,6 +1,7 @@
 //! `diskclean live`: full-screen terminal dashboard.
 
-use crate::fmt::size;
+use crate::fmt::{dur, gb, rate, size};
+use crate::view::{self, Heat, Sort};
 use crate::monitor::{self, App, Level, Monitor, Proc, Slow, HISTORY};
 use crate::sys;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -11,29 +12,6 @@ use std::time::{Duration, Instant};
 
 const TABS: [&str; 7] = ["Overview", "Apps", "Processes", "Power", "Network", "Docker", "Disk"];
 const ACCENT: Color = Color::Cyan;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Sort {
-    Cpu,
-    Mem,
-    Energy,
-    Disk,
-    Net,
-    Name,
-}
-
-impl Sort {
-    fn label(self) -> &'static str {
-        match self {
-            Sort::Cpu => "CPU",
-            Sort::Mem => "memory",
-            Sort::Energy => "energy",
-            Sort::Disk => "disk",
-            Sort::Net => "network",
-            Sort::Name => "name",
-        }
-    }
-}
 
 struct Ui {
     mon: Monitor,
@@ -204,38 +182,11 @@ fn set_tab(ui: &mut Ui, t: usize) {
 
 // ---------------------------------------------------------------- helpers
 
-fn rate(b: u64) -> String {
-    if b == 0 {
-        "·".into()
-    } else {
-        format!("{}/s", size(b))
-    }
-}
-
-fn gb(b: u64) -> String {
-    format!("{:.1} GB", b as f64 / (1u64 << 30) as f64)
-}
-
-fn dur(secs: u64) -> String {
-    let (d, h, m) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60);
-    if d > 0 {
-        format!("{d}d {h}h")
-    } else if h > 0 {
-        format!("{h}h {m:02}m")
-    } else if m > 0 {
-        format!("{m}m")
-    } else {
-        format!("{secs}s")
-    }
-}
-
 fn heat(p: f64) -> Color {
-    if p >= 80.0 {
-        Color::Red
-    } else if p >= 50.0 {
-        Color::Yellow
-    } else {
-        Color::Green
+    match view::heat(p) {
+        Heat::High => Color::Red,
+        Heat::Mid => Color::Yellow,
+        Heat::Low => Color::Green,
     }
 }
 
@@ -270,41 +221,6 @@ fn spark(f: &mut Frame, area: Rect, data: &std::collections::VecDeque<u64>, max:
         s = s.max(m);
     }
     f.render_widget(s, area);
-}
-
-fn sort_apps(apps: &mut [App], by: Sort) {
-    apps.sort_by(|a, b| {
-        let o = match by {
-            Sort::Cpu => b.cpu.total_cmp(&a.cpu),
-            Sort::Mem => b.mem.cmp(&a.mem),
-            Sort::Energy => b.energy.total_cmp(&a.energy),
-            Sort::Disk => (b.read + b.write).cmp(&(a.read + a.write)),
-            Sort::Net => (b.net_in + b.net_out).cmp(&(a.net_in + a.net_out)),
-            Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        };
-        o.then_with(|| a.name.cmp(&b.name))
-    });
-}
-
-fn sort_procs(p: &mut [Proc], by: Sort) {
-    p.sort_by(|a, b| {
-        let o = match by {
-            Sort::Cpu => b.cpu.total_cmp(&a.cpu),
-            Sort::Mem => b.mem.cmp(&a.mem),
-            Sort::Energy => b.energy.total_cmp(&a.energy),
-            Sort::Disk => (b.read + b.write).cmp(&(a.read + a.write)),
-            Sort::Net => (b.net_in + b.net_out).cmp(&(a.net_in + a.net_out)),
-            Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        };
-        o.then_with(|| a.pid.cmp(&b.pid))
-    });
-}
-
-fn matches(filter: &str, a: &str, b: &str) -> bool {
-    filter.is_empty() || {
-        let f = filter.to_lowercase();
-        a.to_lowercase().contains(&f) || b.to_lowercase().contains(&f)
-    }
 }
 
 // ---------------------------------------------------------------- frame
@@ -444,11 +360,11 @@ fn overview(f: &mut Frame, area: Rect, ui: &mut Ui, slow: &Slow) {
     let [a, b, c] = Layout::horizontal([Constraint::Ratio(1, 3); 3]).areas(row3);
     let mut apps = s.apps.clone();
     let n = row3.height.saturating_sub(3) as usize;
-    sort_apps(&mut apps, Sort::Cpu);
+    view::sort(&mut apps, Sort::Cpu);
     top_list(f, a, "Top CPU", apps.iter().take(n).map(|x| (x.name.clone(), format!("{:.0}%", x.cpu), heat(x.cpu as f64 / 2.0))));
-    sort_apps(&mut apps, Sort::Mem);
+    view::sort(&mut apps, Sort::Mem);
     top_list(f, b, "Top memory", apps.iter().take(n).map(|x| (x.name.clone(), gb(x.mem), heat(x.mem as f64 * 400.0 / s.mem_total.max(1) as f64))));
-    sort_apps(&mut apps, Sort::Energy);
+    view::sort(&mut apps, Sort::Energy);
     top_list(
         f,
         c,
@@ -616,8 +532,8 @@ fn disk_panel(f: &mut Frame, area: Rect, ui: &Ui, slow: &Slow) {
 
 fn apps(f: &mut Frame, area: Rect, ui: &mut Ui) {
     let s = &ui.mon.snap;
-    let mut list: Vec<App> = s.apps.iter().filter(|a| matches(&ui.filter, &a.name, "")).cloned().collect();
-    sort_apps(&mut list, ui.sort);
+    let mut list: Vec<App> = s.apps.iter().filter(|a| view::matches(&ui.filter, *a)).cloned().collect();
+    view::sort(&mut list, ui.sort);
     let total_mem = s.mem_total.max(1) as f64;
     let rows: Vec<Row> = list
         .iter()
@@ -642,8 +558,8 @@ fn apps(f: &mut Frame, area: Rect, ui: &mut Ui) {
 
 fn procs(f: &mut Frame, area: Rect, ui: &mut Ui) {
     let s = &ui.mon.snap;
-    let mut list: Vec<Proc> = s.procs.iter().filter(|p| matches(&ui.filter, &p.name, &p.app)).cloned().collect();
-    sort_procs(&mut list, ui.sort);
+    let mut list: Vec<Proc> = s.procs.iter().filter(|p| view::matches(&ui.filter, *p)).cloned().collect();
+    view::sort(&mut list, ui.sort);
     let rows: Vec<Row> = list
         .iter()
         .map(|p| {
@@ -770,8 +686,8 @@ fn power(f: &mut Frame, area: Rect, ui: &mut Ui, slow: &Slow) {
     }
     f.render_widget(Paragraph::new(l).wrap(Wrap { trim: true }).block(panel("Power settings")), settings_a);
 
-    let mut list: Vec<App> = ui.mon.snap.apps.iter().filter(|a| a.energy > 0.0 && matches(&ui.filter, &a.name, "")).cloned().collect();
-    sort_apps(&mut list, Sort::Energy);
+    let mut list: Vec<App> = ui.mon.snap.apps.iter().filter(|a| a.energy > 0.0 && view::matches(&ui.filter, *a)).cloned().collect();
+    view::sort(&mut list, Sort::Energy);
     let total: f32 = list.iter().map(|a| a.energy).sum::<f32>().max(0.1);
     let bw = 14;
     let rows: Vec<Row> = list
@@ -802,8 +718,8 @@ fn network(f: &mut Frame, area: Rect, ui: &mut Ui) {
         f.render_widget(Line::from(vec![Span::styled(rate(v), Style::new().fg(c).bold()), dim(format!("   peak {}", rate(peak)))]), t);
         spark(f, g, q, None, c);
     }
-    let mut list: Vec<App> = s.apps.iter().filter(|a| matches(&ui.filter, &a.name, "")).cloned().collect();
-    sort_apps(&mut list, if ui.sort == Sort::Name { Sort::Name } else { Sort::Net });
+    let mut list: Vec<App> = s.apps.iter().filter(|a| view::matches(&ui.filter, *a)).cloned().collect();
+    view::sort(&mut list, if ui.sort == Sort::Name { Sort::Name } else { Sort::Net });
     let rows: Vec<Row> = list
         .iter()
         .filter(|a| a.net_in + a.net_out > 0 || ui.sort == Sort::Name)
@@ -942,7 +858,7 @@ fn disk(f: &mut Frame, area: Rect, ui: &mut Ui, slow: &Slow) {
     );
 
     let mut writers: Vec<App> = s.apps.iter().filter(|a| a.read + a.write > 0).cloned().collect();
-    sort_apps(&mut writers, Sort::Disk);
+    view::sort(&mut writers, Sort::Disk);
     let rows: Vec<Row> = writers
         .iter()
         .take(6)

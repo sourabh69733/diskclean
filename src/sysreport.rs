@@ -5,10 +5,6 @@ use crate::fmt::*;
 use crate::monitor::{self, App, Level, Monitor};
 use std::time::Duration;
 
-fn gb(b: u64) -> String {
-    format!("{:.1} GB", b as f64 / (1u64 << 30) as f64)
-}
-
 fn top(apps: &[App], n: usize, key: impl Fn(&App) -> f64, show: impl Fn(&App) -> String) {
     let mut v: Vec<&App> = apps.iter().filter(|a| key(a) > 0.0).collect();
     v.sort_by(|a, b| key(b).total_cmp(&key(a)));

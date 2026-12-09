@@ -14,6 +14,7 @@ mod scan;
 mod sys;
 mod sysreport;
 mod tui;
+mod view;
 
 use std::process::ExitCode;
 

@@ -132,3 +132,45 @@ pub fn change(old: Option<u64>, new: u64, w: usize, up_is_good: bool) -> String 
         red(&s)
     }
 }
+
+/// Binary gigabytes with one decimal: "74.5 GB".
+pub fn gb(b: u64) -> String {
+    format!("{:.1} GB", b as f64 / (1u64 << 30) as f64)
+}
+
+/// Bytes per second, or "·" for nothing.
+pub fn rate(b: u64) -> String {
+    if b == 0 {
+        "·".into()
+    } else {
+        format!("{}/s", size(b))
+    }
+}
+
+/// Running time: "3d 4h", "2h 05m", "7m", "40s".
+pub fn dur(secs: u64) -> String {
+    let (d, h, m) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60);
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats() {
+        assert_eq!(gb(80 << 30), "80.0 GB");
+        assert_eq!(rate(0), "·");
+        assert_eq!(dur(40), "40s");
+        assert_eq!(dur(3600 + 5 * 60), "1h 05m");
+        assert_eq!(dur(3 * 86400 + 4 * 3600), "3d 4h");
+    }
+}
