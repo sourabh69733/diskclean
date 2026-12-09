@@ -333,8 +333,8 @@ fn draw(f: &mut Frame, ui: &mut Ui) {
     ui.rows.clear();
     match ui.tab {
         0 => overview(f, body, ui, &slow),
-        1 => {}
-        2 => {}
+        1 => apps(f, body, ui),
+        2 => procs(f, body, ui),
         3 => {}
         4 => {}
         5 => {}
@@ -608,6 +608,69 @@ fn disk_panel(f: &mut Frame, area: Rect, ui: &Ui, slow: &Slow) {
     }
     f.render_widget(Line::from(vec![dim("read "), Span::raw(rate(s.read)), dim("   write "), Span::raw(rate(s.write))]), io);
     spark(f, gr, &ui.mon.hist.write, None, Color::Blue);
+}
+
+fn apps(f: &mut Frame, area: Rect, ui: &mut Ui) {
+    let s = &ui.mon.snap;
+    let mut list: Vec<App> = s.apps.iter().filter(|a| matches(&ui.filter, &a.name, "")).cloned().collect();
+    sort_apps(&mut list, ui.sort);
+    let total_mem = s.mem_total.max(1) as f64;
+    let rows: Vec<Row> = list
+        .iter()
+        .map(|a| {
+            Row::new(vec![
+                Cell::from(a.name.clone()),
+                Cell::from(Line::from(a.procs.to_string()).right_aligned()),
+                Cell::from(Line::from(format!("{:.1}", a.cpu)).right_aligned()).style(Style::new().fg(heat(a.cpu as f64 / 2.0))),
+                Cell::from(Line::from(size(a.mem)).right_aligned()).style(Style::new().fg(heat(a.mem as f64 * 400.0 / total_mem))),
+                Cell::from(Line::from(if a.energy > 0.0 { format!("{:.1}", a.energy) } else { "·".into() }).right_aligned()),
+                Cell::from(Line::from(rate(a.read)).right_aligned()),
+                Cell::from(Line::from(rate(a.write)).right_aligned()),
+            ])
+        })
+        .collect();
+    ui.rows = list.iter().map(|a| (a.name.clone(), monitor::roots(&s.procs, a))).collect();
+    let header = ["App", "Procs", "CPU %", "Memory", "Energy", "Read", "Write"];
+    let widths = [Constraint::Min(24), Constraint::Length(6), Constraint::Length(8), Constraint::Length(10), Constraint::Length(8), Constraint::Length(11), Constraint::Length(11)];
+    let title = format!("Apps ({}) · sorted by {}", list.len(), ui.sort.label());
+    table(f, area, &title, &header, rows, &widths, &mut ui.table);
+}
+
+fn procs(f: &mut Frame, area: Rect, ui: &mut Ui) {
+    let s = &ui.mon.snap;
+    let mut list: Vec<Proc> = s.procs.iter().filter(|p| matches(&ui.filter, &p.name, &p.app)).cloned().collect();
+    sort_procs(&mut list, ui.sort);
+    let rows: Vec<Row> = list
+        .iter()
+        .map(|p| {
+            Row::new(vec![
+                Cell::from(Line::from(p.pid.to_string()).right_aligned()).style(Style::new().fg(Color::DarkGray)),
+                Cell::from(p.name.clone()),
+                Cell::from(p.app.clone()).style(Style::new().fg(Color::DarkGray)),
+                Cell::from(Line::from(format!("{:.1}", p.cpu)).right_aligned()).style(Style::new().fg(heat(p.cpu as f64 / 2.0))),
+                Cell::from(Line::from(size(p.mem)).right_aligned()),
+                Cell::from(Line::from(if p.energy > 0.0 { format!("{:.1}", p.energy) } else { "·".into() }).right_aligned()),
+                Cell::from(Line::from(rate(p.read)).right_aligned()),
+                Cell::from(Line::from(rate(p.write)).right_aligned()),
+                Cell::from(Line::from(if p.runtime > s.uptime { "·".into() } else { dur(p.runtime) }).right_aligned()).style(Style::new().fg(Color::DarkGray)),
+            ])
+        })
+        .collect();
+    ui.rows = list.iter().map(|p| (format!("{} ({})", p.name, p.pid), vec![p.pid])).collect();
+    let header = ["PID", "Process", "App", "CPU %", "Memory", "Energy", "Read", "Write", "Running"];
+    let widths = [
+        Constraint::Length(7),
+        Constraint::Min(18),
+        Constraint::Length(22),
+        Constraint::Length(7),
+        Constraint::Length(10),
+        Constraint::Length(7),
+        Constraint::Length(11),
+        Constraint::Length(11),
+        Constraint::Length(8),
+    ];
+    let title = format!("Processes ({}) · sorted by {}", list.len(), ui.sort.label());
+    table(f, area, &title, &header, rows, &widths, &mut ui.table);
 }
 
 fn table(f: &mut Frame, area: Rect, title: &str, header: &[&str], rows: Vec<Row>, widths: &[Constraint], state: &mut TableState) {
