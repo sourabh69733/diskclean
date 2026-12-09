@@ -1,6 +1,7 @@
 //! `diskclean bar`: a menu bar item with CPU and free disk, and a menu with live stats.
 //! No window and no Dock icon. Collects every 5 s on a low-cost schedule.
 
+use crate::fmt::gb;
 use crate::{monitor, record, sys};
 use std::collections::HashMap;
 use std::fs;
@@ -38,10 +39,6 @@ enum Ev {
 
 fn plist_file() -> PathBuf {
     sys::home().join(format!("Library/LaunchAgents/{LABEL}.plist"))
-}
-
-fn gb(b: u64) -> String {
-    format!("{:.1} GB", b as f64 / (1u64 << 30) as f64)
 }
 
 /// Collects forever, sending a fresh `Stats` every 5 s.
@@ -303,8 +300,9 @@ fn single_instance() -> Option<fs::File> {
 }
 
 fn write_plist() -> Result<(), String> {
-    let bin = sys::home().join(".local/bin/diskclean");
-    let exe = if bin.exists() { bin } else { std::env::current_exe().map_err(|e| e.to_string())? };
+    // The app's copy has the menu bar code; the terminal command may not.
+    let app = sys::home().join("Applications/diskclean.app/Contents/MacOS/diskclean");
+    let exe = if app.exists() { app } else { std::env::current_exe().map_err(|e| e.to_string())? };
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

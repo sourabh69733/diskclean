@@ -1,18 +1,24 @@
 [package]
 name = "diskclean"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "See where disk space goes on macOS and clean it safely"
 
 [dependencies]
-eframe = "0.38"
-egui_extras = "0.38"
-egui_plot = "0.39"
+eframe = { version = "0.38", optional = true }
+egui_extras = { version = "0.38", optional = true }
+egui_plot = { version = "0.39", optional = true }
 ratatui = "0.30"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
-tray-icon = "0.28"
-winit = "0.30"
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
+tray-icon = { version = "0.28", optional = true }
+winit = { version = "0.30", optional = true }
 sysinfo = { version = "0.40", default-features = false, features = ["system", "network"] }
+
+[features]
+# The desktop app and menu bar item. `--no-default-features` builds the small
+# terminal-only command.
+default = ["gui"]
+gui = ["dep:eframe", "dep:egui_extras", "dep:egui_plot", "dep:tray-icon", "dep:winit", "dep:objc2-foundation"]
 
 [profile.release]
 opt-level = 3

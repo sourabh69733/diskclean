@@ -1,8 +1,10 @@
+#[cfg(feature = "gui")]
 mod bar;
 mod clean;
 mod cli;
 mod docker;
 mod fmt;
+#[cfg(feature = "gui")]
 mod gui;
 mod history;
 mod monitor;
@@ -41,7 +43,8 @@ USAGE
       --review                with --yes, also clean the review items
       --only ID,ID            limit to these items (ids are shown in the list)
       --age-hours N           temp folders untouched for N hours (default 24)
-      --job-days N            batch jobs untouched for N days (default 7)
+      --days N                folder rules from clean.txt: untouched N days
+                              (default: each rule's own)
   diskclean history           Free space over past runs and what grew.
       -n N                    runs to show (default 20)
   diskclean live              Live dashboard: CPU, memory, battery, energy per app,
@@ -68,6 +71,8 @@ OPTIONS
 FILES
   ~/.config/diskclean/watch.txt   extra paths to watch, one per line (\"Label = path\")
   ~/.config/diskclean/stale.txt   extra folders for `stale`, one per line
+  ~/.config/diskclean/clean.txt   folders whose old entries `clean` offers to delete
+                                  (\"id | what | folder | days | note\")
   ~/.local/share/diskclean/history.tsv   sizes from past runs
   ~/.local/share/diskclean/spots.tsv     last watched-folder sizes (live/app)
   ~/.local/share/diskclean/samples.tsv   one line a minute from `record` (2 weeks)
@@ -98,12 +103,18 @@ fn main() -> ExitCode {
         "clean" | "c" => clean::run(rest),
         "history" | "h" => history::show(rest),
         "live" | "l" => tui::run(rest),
+        #[cfg(feature = "gui")]
         "app" | "a" => gui::run(rest),
+        #[cfg(not(feature = "gui"))]
+        "app" | "a" => in_app(&["app"], rest),
         "sys" => sysreport::run(rest),
         "record" => record::run(rest),
         "past" | "p" => past::run(rest),
         "alerts" => record::alerts(rest),
+        #[cfg(feature = "gui")]
         "bar" => bar::run(rest),
+        #[cfg(not(feature = "gui"))]
+        "bar" => in_app(&["bar"], rest),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())
@@ -120,5 +131,21 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The terminal-only build runs the desktop app and menu bar item from the
+/// installed diskclean.app, which carries the UI.
+#[cfg(not(feature = "gui"))]
+fn in_app(cmd: &[&str], rest: &[String]) -> Result<(), String> {
+    let exe = sys::home().join("Applications/diskclean.app/Contents/MacOS/diskclean");
+    if !exe.exists() {
+        return Err("this build has no desktop UI and diskclean.app is not installed. Run ./install.sh.".into());
+    }
+    let ok = std::process::Command::new(&exe).args(cmd).args(rest).status().map_err(|e| e.to_string())?.success();
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{} {} failed", exe.display(), cmd.join(" ")))
     }
 }

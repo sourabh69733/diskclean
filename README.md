@@ -10,8 +10,18 @@ memory, battery, energy, network, Docker and disk use in the terminal or a deskt
 ./install.sh
 ```
 
-This builds the command into `~/.local/bin/diskclean` and the desktop app into
-`~/Applications/diskclean.app` (find it with Spotlight or Launchpad, or drag it to the Dock).
+This builds two things:
+
+- `~/.local/bin/diskclean`: the terminal command (about 1.2 MB, no desktop UI).
+  The background recorder runs this one. `diskclean app` and `diskclean bar`
+  hand over to the app.
+- `~/Applications/diskclean.app`: everything plus the desktop window and menu bar
+  item (about 10 MB). Find it with Spotlight or Launchpad, or drag it to the Dock.
+
+To build by hand: `cargo build --release --no-default-features` for the terminal
+command, `cargo build --release` for the full app. `cargo test` runs the tests,
+including the macOS output parsers against real captured outputs in `src/testdata/`.
+The icon is drawn by `assets/make_icon.py`.
 
 ## Everyday use
 
@@ -115,7 +125,7 @@ Chrome and Spotify caches. Chrome and Spotify are skipped while those apps are o
 
 **Review** (asked one by one, or `--yes --review`):
 Docker images no container uses, scratch folders of Claude sessions idle for
-3+ days, batch jobs untouched for 7+ days, and the Trash.
+3+ days, old entries of folders listed in `clean.txt` (see Config), and the Trash.
 
 Nothing else is deleted. `stale --delete` only removes the folders it lists,
 after asking. Read-only folders (common in saved task fixtures) are handled.
@@ -130,6 +140,15 @@ after asking. Read-only folders (common in saved task fixtures) are handled.
 
 ## Config
 
-- `~/.config/diskclean/watch.txt`: extra places to watch, one per line, `Label = ~/path` or just `~/path`
-- `~/.config/diskclean/stale.txt`: extra folders whose sub-folders `stale` should check
+All three are plain text, one entry per line, `#` for comments. Nothing
+specific to one machine is built in; your own folders go here.
+
+- `~/.config/diskclean/watch.txt`: extra places shown in reports and the Disk view,
+  `Label = ~/path`, optionally `| hint`, or just `~/path`
+- `~/.config/diskclean/stale.txt`: folders whose sub-folders `stale` checks
+  (`~/Downloads` is always included)
+- `~/.config/diskclean/clean.txt`: folders whose old entries `clean` offers to
+  delete, always asking first: `id | what | folder | days | note`, for example
+  `batch-jobs | Old batch jobs | ~/.batch/jobs | 7 | can be downloaded again`.
+  `clean --only <id>` picks one; `clean --days N` overrides the days of all of them.
 - `~/.local/share/diskclean/history.tsv`: sizes from past runs (trimmed automatically)
