@@ -1,5 +1,7 @@
 mod cli;
+mod docker;
 mod fmt;
+mod paths;
 mod scan;
 mod sys;
 
