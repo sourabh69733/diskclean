@@ -42,7 +42,7 @@ fn field(line: &str, key: &str) -> Option<String> {
 }
 
 /// Docker sizes such as `7.46GB (80%)` use 1000-based units.
-fn parse(s: &str) -> u64 {
+pub fn parse(s: &str) -> u64 {
     let s = s.split_whitespace().next().unwrap_or("");
     let idx = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
     let n: f64 = s[..idx].parse().unwrap_or(0.0);

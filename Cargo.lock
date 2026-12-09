@@ -951,11 +951,12 @@ dependencies = [
 
 [[package]]
 name = "diskclean"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui_extras",
  "egui_plot",
+ "objc2-foundation 0.3.2",
  "ratatui",
  "sysinfo",
 ]

@@ -1,5 +1,8 @@
 //! `diskclean app`: native desktop window (egui). Uses the same data as `live`.
 
+mod explore;
+mod images;
+
 use crate::fmt::size;
 use crate::monitor::{self, App, Level, Monitor, Proc, Slow};
 use crate::sys;
@@ -81,11 +84,15 @@ struct Gui {
     hist_hours: i64,
     /// Samples and alerts from `diskclean record`, reloaded every minute.
     hist: Option<(Instant, Vec<crate::record::Sample>, Vec<crate::record::Alert>)>,
+    explore: Option<explore::Explorer>,
+    images: images::Images,
+    /// Reload the image list once the running job ends.
+    reload_images: bool,
 }
 
-pub fn run(_raw: &[String]) -> Result<(), String> {
-    // Apps started from Finder get a bare PATH; add the usual tool folders so
-    // docker and friends are found.
+/// Apps started from Finder or launchd get a bare PATH; add the usual tool
+/// folders so docker and friends are found.
+pub fn extend_path() {
     let home = sys::home();
     let extra = [
         "/opt/homebrew/bin".to_string(),
@@ -101,6 +108,10 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
         }
     }
     std::env::set_var("PATH", parts.join(":"));
+}
+
+pub fn run(_raw: &[String]) -> Result<(), String> {
+    extend_path();
 
     let mon = Monitor::new(true)?;
     let view = std::env::var("DISKCLEAN_VIEW").ok().and_then(|v| v.parse::<usize>().ok()).and_then(|i| VIEWS.get(i.wrapping_sub(1))).map_or(View::Overview, |v| v.0);
@@ -130,8 +141,16 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 shot,
                 hist_hours: 24,
                 hist: None,
+                explore: None,
+                images: images::Images::default(),
+                reload_images: false,
             };
             g.set_view(view);
+            // Test hook: open the folder browser at a path.
+            if let Some(p) = std::env::var("DISKCLEAN_BROWSE").ok().filter(|p| !p.is_empty()) {
+                g.explore = Some(explore::Explorer::open(sys::expand(&p)));
+                g.set_view(View::Disk);
+            }
             Ok(Box::new(g))
         }),
     )
@@ -1211,12 +1230,26 @@ impl Gui {
                 ));
             }
         });
+        ui.add_space(10.0);
+        self.docker_images(ui);
     }
 
     // ------------------------------------------------------------ disk
 
     fn disk(&mut self, ui: &mut Ui, slow: &Slow) {
-        self.header(ui, "Disk", false);
+        if self.explore.is_some() {
+            self.explorer(ui);
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("Disk").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Browse home folder").clicked() {
+                    self.explore = Some(explore::Explorer::open(sys::home()));
+                }
+            });
+        });
+        ui.add_space(6.0);
         let s = &self.mon.snap;
         let hist = &self.mon.hist;
         ui.columns(2, |c| {
@@ -1248,6 +1281,7 @@ impl Gui {
         let spots = slow.spots.clone();
         let last_report = slow.last_report;
         let mut rescan = false;
+        let mut browse: Option<std::path::PathBuf> = None;
         card(ui, &format!("WATCHED PLACES · {when}"), |ui| {
             if let Some(t) = last_report {
                 muted(ui, format!("Change is since the last `diskclean` report ({}).", crate::fmt::ago(now - t)));
@@ -1268,9 +1302,14 @@ impl Gui {
                     };
                     muted(ui, if sp.newest > 0 { crate::fmt::age(now - sp.newest) } else { String::new() });
                     muted(ui, &sp.hint);
-                    if ui.small_button("Show in Finder").clicked() {
-                        let _ = std::process::Command::new("open").arg("-R").arg(sys::expand(&sp.path)).spawn();
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Browse").on_hover_text("See what is inside, biggest first").clicked() {
+                            browse = Some(sys::expand(&sp.path));
+                        }
+                        if ui.small_button("Finder").clicked() {
+                            let _ = std::process::Command::new("open").arg("-R").arg(sys::expand(&sp.path)).spawn();
+                        }
+                    });
                     ui.end_row();
                 }
             });
@@ -1281,6 +1320,9 @@ impl Gui {
         });
         if rescan {
             self.mon.wants.rescan.store(true, Relaxed);
+        }
+        if let Some(p) = browse {
+            self.explore = Some(explore::Explorer::open(p));
         }
         ui.add_space(10.0);
         let (mut preview, mut clean) = (false, false);
@@ -1321,17 +1363,28 @@ impl Gui {
 
     // ------------------------------------------------------------ actions
 
+    /// Runs `diskclean` with `args` in the background and shows its output.
     fn start_job(&mut self, title: &str, args: &[&str]) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| "diskclean".into());
+        let mut a: Vec<&str> = args.to_vec();
+        a.push("--no-color");
+        self.start_cmd(title, &exe.display().to_string(), &a);
+    }
+
+    fn start_cmd(&mut self, title: &str, program: &str, args: &[&str]) {
         let out = Arc::new(Mutex::new(String::new()));
         let done = Arc::new(AtomicBool::new(false));
         let (o, d) = (Arc::clone(&out), Arc::clone(&done));
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).chain(["--no-color".to_string()]).collect();
+        let program = program.to_string();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         std::thread::spawn(move || {
-            let exe = std::env::current_exe().unwrap_or_else(|_| "diskclean".into());
-            let r = std::process::Command::new(exe).args(&args).stdin(std::process::Stdio::null()).output();
+            let r = std::process::Command::new(&program).args(&args).stdin(std::process::Stdio::null()).output();
             let text = match r {
-                Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
-                Err(e) => format!("could not run: {e}"),
+                Ok(o) => {
+                    let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                    if t.trim().is_empty() && o.status.success() { "Done.".to_string() } else { t }
+                }
+                Err(e) => format!("could not run {program}: {e}"),
             };
             // Drop progress lines that use carriage returns.
             *o.lock().unwrap() = text.split('\n').map(|l| l.rsplit('\r').next().unwrap_or("")).collect::<Vec<_>>().join("\n");
@@ -1341,6 +1394,12 @@ impl Gui {
     }
 
     fn modals(&mut self, ctx: &egui::Context) {
+        self.explorer_modal(ctx);
+        self.images_modal(ctx);
+        if self.reload_images && self.job.as_ref().is_none_or(|j| j.done.load(Relaxed)) {
+            self.reload_images = false;
+            self.images.refresh(ctx);
+        }
         if let Some((name, pids)) = self.confirm.clone() {
             let r = egui::Modal::new(egui::Id::unique("diskclean-quit")).show(ctx, |ui| {
                 ui.set_width(380.0);

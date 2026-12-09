@@ -1,6 +1,6 @@
 [package]
 name = "diskclean"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "See where disk space goes on macOS and clean it safely"
 
@@ -9,6 +9,7 @@ eframe = "0.38"
 egui_extras = "0.38"
 egui_plot = "0.39"
 ratatui = "0.30"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system", "network"] }
 
 [profile.release]
