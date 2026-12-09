@@ -20,14 +20,6 @@ pub(super) struct Images {
     pub confirm: Option<Img>,
 }
 
-fn json(line: &str, key: &str) -> String {
-    let pat = format!("\"{key}\":\"");
-    line.find(&pat)
-        .map(|i| &line[i + pat.len()..])
-        .and_then(|r| r.find('"').map(|j| r[..j].to_string()))
-        .unwrap_or_default()
-}
-
 fn load() -> Result<Vec<Img>, String> {
     let t = Duration::from_secs(20);
     let out = sys::run("docker", &["images", "--no-trunc", "--format", "{{json .}}"], t).ok_or("Docker did not answer.")?;
@@ -41,12 +33,12 @@ fn load() -> Result<Vec<Img>, String> {
         .lines()
         .filter(|l| l.contains('{'))
         .map(|l| {
-            let (repo, tag, id) = (json(l, "Repository"), json(l, "Tag"), json(l, "ID"));
+            let (repo, tag, id) = (crate::docker::field(l, "Repository").unwrap_or_default(), crate::docker::field(l, "Tag").unwrap_or_default(), crate::docker::field(l, "ID").unwrap_or_default());
             let name = if repo == "<none>" { "<none> (untagged)".to_string() } else { format!("{repo}:{tag}") };
             let short = id.trim_start_matches("sha256:").chars().take(12).collect::<String>();
             let in_use = used.iter().any(|u| *u == name || *u == repo || u.contains(&short) || (tag == "latest" && *u == repo));
             let target = if repo == "<none>" { short.clone() } else { name.clone() };
-            Img { name, id: short, target, size: crate::docker::parse(&json(l, "Size")), created: json(l, "CreatedSince"), in_use }
+            Img { name, id: short, target, size: crate::docker::parse(&crate::docker::field(l, "Size").unwrap_or_default()), created: crate::docker::field(l, "CreatedSince").unwrap_or_default(), in_use }
         })
         .collect();
     v.sort_by(|a, b| b.size.cmp(&a.size));

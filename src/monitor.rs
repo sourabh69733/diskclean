@@ -507,7 +507,10 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
 // ---------------------------------------------------------------- sources
 
 pub fn vm_stat() -> Option<VmMem> {
-    let out = sys::run("vm_stat", &[], Duration::from_secs(5))?;
+    parse_vm_stat(&sys::run("vm_stat", &[], Duration::from_secs(5))?)
+}
+
+fn parse_vm_stat(out: &str) -> Option<VmMem> {
     let page: u64 = out
         .lines()
         .next()
@@ -522,6 +525,9 @@ pub fn vm_stat() -> Option<VmMem> {
                 v.insert(k.trim().trim_matches('"'), n);
             }
         }
+    }
+    if v.is_empty() {
+        return None;
     }
     let g = |k: &str| v.get(k).copied().unwrap_or(0);
     Some(VmMem {
@@ -558,9 +564,12 @@ fn ioreg_val<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 }
 
 pub fn battery() -> Option<Battery> {
-    let out = sys::run("ioreg", &["-rn", "AppleSmartBattery"], Duration::from_secs(5))?;
-    let num = |k: &str| ioreg_val(&out, k).and_then(|v| v.parse::<u64>().ok());
-    let yes = |k: &str| ioreg_val(&out, k) == Some("Yes");
+    parse_battery(&sys::run("ioreg", &["-rn", "AppleSmartBattery"], Duration::from_secs(5))?)
+}
+
+fn parse_battery(out: &str) -> Option<Battery> {
+    let num = |k: &str| ioreg_val(out, k).and_then(|v| v.parse::<u64>().ok());
+    let yes = |k: &str| ioreg_val(out, k) == Some("Yes");
     let percent = num("CurrentCapacity")? as u32;
     let health = match (num("AppleRawMaxCapacity"), num("DesignCapacity")) {
         (Some(m), Some(d)) if d > 0 => Some((m * 100 / d) as u32),
@@ -600,10 +609,12 @@ pub fn battery() -> Option<Battery> {
 
 /// Energy impact per pid from `top`, which can see every user's processes.
 fn energy() -> HashMap<u32, f32> {
-    let Some(out) = sys::run("top", &["-l", "2", "-s", "1", "-n", "40", "-o", "power", "-stats", "pid,power"], Duration::from_secs(10))
-    else {
-        return HashMap::new();
-    };
+    sys::run("top", &["-l", "2", "-s", "1", "-n", "40", "-o", "power", "-stats", "pid,power"], Duration::from_secs(10))
+        .map_or_else(HashMap::new, |o| parse_top_power(&o))
+}
+
+/// Pid and power columns of the second `top` sample (the first has no rates).
+fn parse_top_power(out: &str) -> HashMap<u32, f32> {
     let mut m = HashMap::new();
     let mut headers = 0;
     for l in out.lines() {
@@ -624,10 +635,12 @@ fn energy() -> HashMap<u32, f32> {
 
 /// Network bytes per second per pid, from the second `nettop` sample.
 fn nettop() -> HashMap<u32, (u64, u64)> {
-    let Some(out) = sys::run("nettop", &["-P", "-L", "2", "-d", "-s", "1", "-x", "-J", "bytes_in,bytes_out"], Duration::from_secs(8))
-    else {
-        return HashMap::new();
-    };
+    sys::run("nettop", &["-P", "-L", "2", "-d", "-s", "1", "-x", "-J", "bytes_in,bytes_out"], Duration::from_secs(8))
+        .map_or_else(HashMap::new, |o| parse_nettop(&o))
+}
+
+/// Rows look like `apsd.382,7810,62579,`; the second sample holds the deltas.
+fn parse_nettop(out: &str) -> HashMap<u32, (u64, u64)> {
     let last = out.rsplit(",bytes_in,bytes_out,").next().unwrap_or("");
     let mut m = HashMap::new();
     for l in last.lines() {
@@ -646,7 +659,10 @@ fn nettop() -> HashMap<u32, (u64, u64)> {
 
 /// What keeps the Mac awake, from `pmset -g assertions`.
 fn blockers() -> Vec<Blocker> {
-    let Some(out) = sys::run("pmset", &["-g", "assertions"], Duration::from_secs(5)) else { return Vec::new() };
+    sys::run("pmset", &["-g", "assertions"], Duration::from_secs(5)).map_or_else(Vec::new, |o| parse_assertions(&o))
+}
+
+fn parse_assertions(out: &str) -> Vec<Blocker> {
     let keep = ["PreventUserIdleSystemSleep", "PreventSystemSleep", "NoIdleSleepAssertion", "PreventUserIdleDisplaySleep", "NoDisplaySleepAssertion"];
     let mut v = Vec::new();
     for l in out.lines() {
@@ -667,40 +683,41 @@ fn blockers() -> Vec<Blocker> {
 fn power() -> Power {
     let mut p = Power::default();
     if let Some(out) = sys::run("pmset", &["-g", "custom"], Duration::from_secs(5)) {
-        let mut in_batt = false;
-        for l in out.lines() {
-            if !l.starts_with(' ') {
-                in_batt = l.starts_with("Battery Power");
-                continue;
-            }
-            if !in_batt {
-                continue;
-            }
-            let mut f = l.split_whitespace();
-            match (f.next(), f.next().and_then(|v| v.parse::<u32>().ok())) {
-                (Some("lowpowermode"), Some(v)) => p.low_power_battery = Some(v == 1),
-                (Some("displaysleep"), Some(v)) => p.display_sleep_battery = Some(v),
-                _ => {}
-            }
-        }
+        parse_pmset_custom(&out, &mut p);
     }
     if let Some(out) = sys::run("pmset", &["-g", "therm"], Duration::from_secs(5)) {
-        p.thermal = out
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("Note: No ") && !l.contains("Thermal Warning Level") && !l.contains("Performance Warning Level"))
-            .map(str::to_string)
-            .collect();
+        p.thermal = parse_therm(&out);
     }
     p
 }
 
-fn json_field(line: &str, key: &str) -> String {
-    let pat = format!("\"{key}\":\"");
-    line.find(&pat)
-        .map(|i| &line[i + pat.len()..])
-        .and_then(|r| r.find('"').map(|j| r[..j].to_string()))
-        .unwrap_or_default()
+/// Low Power Mode and display sleep from the "Battery Power:" section.
+fn parse_pmset_custom(out: &str, p: &mut Power) {
+    let mut in_batt = false;
+    for l in out.lines() {
+        if !l.starts_with(' ') {
+            in_batt = l.starts_with("Battery Power");
+            continue;
+        }
+        if !in_batt {
+            continue;
+        }
+        let mut f = l.split_whitespace();
+        match (f.next(), f.next().and_then(|v| v.parse::<u32>().ok())) {
+            (Some("lowpowermode"), Some(v)) => p.low_power_battery = Some(v == 1),
+            (Some("displaysleep"), Some(v)) => p.display_sleep_battery = Some(v),
+            _ => {}
+        }
+    }
+}
+
+/// Thermal notes, without the "nothing recorded" lines.
+fn parse_therm(out: &str) -> Vec<String> {
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Note: No ") && !l.contains("Thermal Warning Level") && !l.contains("Performance Warning Level"))
+        .map(str::to_string)
+        .collect()
 }
 
 fn docker_info(prev: &DockerInfo, info_due: bool, df_due: bool) -> DockerInfo {
@@ -717,19 +734,7 @@ fn docker_info(prev: &DockerInfo, info_due: bool, df_due: bool) -> DockerInfo {
         d.vm_mem = f.next().and_then(|v| v.parse().ok());
     }
     if let Some(out) = sys::run("docker", &["stats", "--no-stream", "--format", "{{json .}}"], Duration::from_secs(15)) {
-        d.containers = out
-            .lines()
-            .filter(|l| l.contains('{'))
-            .map(|l| Container {
-                name: json_field(l, "Name"),
-                cpu: json_field(l, "CPUPerc").trim_end_matches('%').parse().unwrap_or(0.0),
-                mem: json_field(l, "MemUsage"),
-                mem_pct: json_field(l, "MemPerc").trim_end_matches('%').parse().unwrap_or(0.0),
-                net: json_field(l, "NetIO"),
-                block: json_field(l, "BlockIO"),
-            })
-            .collect();
-        d.containers.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+        d.containers = parse_docker_stats(&out);
     }
     if df_due {
         if let Some(df) = crate::docker::usage() {
@@ -737,6 +742,24 @@ fn docker_info(prev: &DockerInfo, info_due: bool, df_due: bool) -> DockerInfo {
         }
     }
     d
+}
+
+/// One container per `{{json .}}` line, busiest first.
+fn parse_docker_stats(out: &str) -> Vec<Container> {
+    let mut v: Vec<Container> = out
+            .lines()
+            .filter(|l| l.contains('{'))
+            .map(|l| Container {
+                name: crate::docker::field(l, "Name").unwrap_or_default(),
+                cpu: crate::docker::field(l, "CPUPerc").unwrap_or_default().trim_end_matches('%').parse().unwrap_or(0.0),
+                mem: crate::docker::field(l, "MemUsage").unwrap_or_default(),
+                mem_pct: crate::docker::field(l, "MemPerc").unwrap_or_default().trim_end_matches('%').parse().unwrap_or(0.0),
+                net: crate::docker::field(l, "NetIO").unwrap_or_default(),
+                block: crate::docker::field(l, "BlockIO").unwrap_or_default(),
+            })
+            .collect();
+    v.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+    v
 }
 
 fn spot_sizes() -> Vec<SpotSize> {
@@ -922,4 +945,126 @@ pub fn insights(snap: &Snap, slow: &Slow, hist: &History) -> Vec<(Level, String)
     }
     v.sort_by_key(|(l, _)| *l);
     v
+}
+
+// Real outputs captured on macOS (Apple M3); expected values were read from the
+// files by hand, so a format change in a macOS update shows up here.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: u64 = 16384;
+
+    #[test]
+    fn vm_stat_pages_to_bytes() {
+        let v = parse_vm_stat(include_str!("testdata/vm_stat.txt")).unwrap();
+        assert_eq!(v.app, (336925 - 5911) * PAGE);
+        assert_eq!(v.wired, 134718 * PAGE);
+        assert_eq!(v.compressed, 383597 * PAGE);
+        assert_eq!(v.cached, (152259 + 5911) * PAGE);
+        assert_eq!(v.free, 4686 * PAGE);
+        assert_eq!((v.swapins, v.swapouts), (333835, 720963));
+        assert!(parse_vm_stat("garbage").is_none());
+    }
+
+    #[test]
+    fn vm_stat_reads_the_page_size() {
+        let v = parse_vm_stat("Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free:  10.\n").unwrap();
+        assert_eq!(v.free, 40960);
+    }
+
+    #[test]
+    fn battery_on_battery() {
+        let b = parse_battery(include_str!("testdata/ioreg_battery.txt")).unwrap();
+        assert_eq!((b.percent, b.cycles), (47, 537));
+        assert_eq!(b.health, Some(3707 * 100 / 4563));
+        assert!(!b.on_ac && !b.charging && !b.full);
+        // InstantAmperage 18446744073709549282 is -2334 mA at 11.183 V.
+        assert!((b.watts - 11.183 * -2.334).abs() < 0.01, "{}", b.watts);
+        assert_eq!(b.to_empty, Some(71));
+        assert_eq!(b.to_full, None, "65535 means no estimate");
+        assert_eq!(b.adapter_w, None);
+    }
+
+    #[test]
+    fn battery_charging_on_ac() {
+        let t = r#"
+    "CurrentCapacity" = 80
+    "Voltage" = 12000
+    "InstantAmperage" = 1500
+    "ExternalConnected" = Yes
+    "IsCharging" = No
+    "AvgTimeToFull" = 45
+    "AdapterDetails" = {"Watts"=35,"Name"="35W USB-C Power Adapter"}
+"#;
+        let b = parse_battery(t).unwrap();
+        assert!(b.on_ac && b.charging, "power flowing in counts as charging");
+        assert!((b.watts - 18.0).abs() < 0.01);
+        assert_eq!(b.to_full, Some(45));
+        assert_eq!(b.to_empty, None);
+        assert_eq!(b.adapter_w, Some(35));
+        assert_eq!(b.adapter, "35W USB-C Power Adapter");
+        assert!(parse_battery("no battery here").is_none(), "desktop Macs have none");
+    }
+
+    #[test]
+    fn top_power_uses_second_sample() {
+        let m = parse_top_power(include_str!("testdata/top_power.txt"));
+        assert_eq!(m.get(&54203), Some(&231.6));
+        assert_eq!(m.get(&411), Some(&18.0));
+        assert_eq!(m.len(), 8, "-n 8 rows of the second sample");
+    }
+
+    #[test]
+    fn nettop_second_block_per_pid() {
+        let m = parse_nettop(include_str!("testdata/nettop.txt"));
+        assert_eq!(m.get(&483), Some(&(30725, 10133)));
+        assert_eq!(m.get(&730), Some(&(673, 42112)), "names with spaces and dots");
+        assert_eq!(m.get(&16902), Some(&(34664, 0)));
+        assert_eq!(m.values().filter(|v| v.0 + v.1 > 0).count(), 4);
+        assert!(parse_nettop("").is_empty());
+    }
+
+    #[test]
+    fn assertions_skip_powerd() {
+        let v = parse_assertions(include_str!("testdata/pmset_assertions.txt"));
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!((v[0].pid, v[0].process.as_str(), v[0].kind.as_str(), v[0].reason.as_str()), (25975, "Claude", "NoIdleSleepAssertion", "Electron"));
+    }
+
+    #[test]
+    fn pmset_custom_battery_section() {
+        let mut p = Power::default();
+        parse_pmset_custom(include_str!("testdata/pmset_custom.txt"), &mut p);
+        assert_eq!((p.low_power_battery, p.display_sleep_battery), (Some(false), Some(120)));
+        let mut q = Power::default();
+        parse_pmset_custom("AC Power:\n lowpowermode 1\nBattery Power:\n lowpowermode 1\n displaysleep 2\n", &mut q);
+        assert_eq!((q.low_power_battery, q.display_sleep_battery), (Some(true), Some(2)));
+    }
+
+    #[test]
+    fn therm_keeps_only_real_warnings() {
+        assert!(parse_therm(include_str!("testdata/pmset_therm.txt")).is_empty());
+        let v = parse_therm("2026-12-10 Thermal Warning Level set to 0\nCPU_Speed_Limit \t= 80\n");
+        assert_eq!(v, vec!["CPU_Speed_Limit \t= 80"]);
+    }
+
+    #[test]
+    fn docker_stats_busiest_first() {
+        let v = parse_docker_stats(include_str!("testdata/docker_stats.txt"));
+        let names: Vec<&str> = v.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["hr-1803669196c5", "hr-982c2146a82f", "hr-aa490b80cb9a", "app-db"]);
+        assert!((v[3].cpu - 1.44).abs() < 1e-4 && (v[3].mem_pct - 0.25).abs() < 1e-4);
+        assert_eq!(v[3].block, "1.77MB / 299kB");
+    }
+
+    #[test]
+    fn app_names() {
+        let chrome = Path::new("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)");
+        assert_eq!(app_name("Google Chrome Helper (Renderer)", Some(chrome)), "Google Chrome");
+        assert_eq!(app_name("com.apple.Virtualization.VirtualMachine", None), "Virtual machines (Docker, Claude)");
+        assert_eq!(app_name("python3.12", None), "Python");
+        assert_eq!(app_name("com.docker.backend", None), "Docker");
+        assert_eq!(app_name("zsh", None), "zsh");
+    }
 }
