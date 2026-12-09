@@ -798,3 +798,104 @@ pub fn want_spots(m: &Monitor) {
 }
 
 // ---------------------------------------------------------------- insights
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Level {
+    Bad,
+    Warn,
+    Info,
+}
+
+/// Plain-language findings: what is wrong right now and why.
+pub fn insights(snap: &Snap, slow: &Slow, hist: &History) -> Vec<(Level, String)> {
+    let mut v = Vec::new();
+    let ncores = snap.cores.len().max(1) as f32;
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+
+    // CPU: judge on the last 30 s so a short spike does not alarm.
+    let recent: Vec<u64> = hist.cpu.iter().rev().take(30).copied().collect();
+    let avg = if recent.is_empty() { 0.0 } else { recent.iter().sum::<u64>() as f32 / recent.len() as f32 };
+    let mut by_cpu: Vec<&App> = snap.apps.iter().collect();
+    by_cpu.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+    if avg >= 60.0 {
+        let top = by_cpu.first();
+        let who = top.map(|a| format!(": {} uses {:.1} of {} cores", a.name, a.cpu / 100.0, ncores as u32)).unwrap_or_default();
+        v.push((if avg >= 85.0 { Level::Bad } else { Level::Warn }, format!("CPU busy ({avg:.0}% for 30 s){who}. This is what heats the laptop.")));
+    }
+    for a in by_cpu.iter().take(3) {
+        if a.name.starts_with("Virtual machines") && a.cpu >= 150.0 {
+            let ctr = slow
+                .docker
+                .as_ref()
+                .and_then(|d| d.containers.first())
+                .map(|c| format!(" Busiest container: {} ({:.0}%).", c.name, c.cpu))
+                .unwrap_or_default();
+            v.push((Level::Warn, format!("Docker VM is using {:.1} cores.{ctr}", a.cpu / 100.0)));
+        }
+    }
+
+    // Memory.
+    match slow.pressure {
+        4 => v.push((Level::Bad, "Memory pressure is critical: apps will slow down. Quit big apps.".into())),
+        2 => v.push((Level::Warn, "Memory pressure is high: macOS is compressing and swapping.".into())),
+        _ => {}
+    }
+    if snap.swap_used > 2 << 30 {
+        v.push((Level::Warn, format!("Swap in use: {:.1} GB written to disk because memory is full.", gb(snap.swap_used))));
+    }
+    let mut by_mem: Vec<&App> = snap.apps.iter().collect();
+    by_mem.sort_by(|a, b| b.mem.cmp(&a.mem));
+    if let Some(a) = by_mem.first().filter(|a| a.mem > snap.mem_total / 4) {
+        v.push((Level::Info, format!("{} holds {:.1} GB of memory ({} processes).", a.name, gb(a.mem), a.procs)));
+    }
+
+    // Battery.
+    if let Some(b) = &slow.battery {
+        if b.on_ac && b.watts < -1.0 {
+            let w = b.adapter_w.map(|w| format!("{w} W charger")).unwrap_or_else(|| "charger".into());
+            v.push((Level::Bad, format!("Battery draining while plugged in ({:.0} W): the {w} is too weak for this load.", -b.watts)));
+        } else if !b.on_ac && b.watts < -15.0 {
+            v.push((Level::Warn, format!("Heavy battery drain: {:.0} W. Check the energy column for the cause.", -b.watts)));
+        }
+        if let Some(h) = b.health.filter(|&h| h < 85) {
+            v.push((if h < 80 { Level::Warn } else { Level::Info }, format!("Battery health {h}% after {} cycles: it holds {}% less than new.", b.cycles, 100 - h)));
+        }
+    }
+    for t in &slow.power.thermal {
+        v.push((Level::Bad, format!("Thermal: {t}")));
+    }
+    let blockers: Vec<String> = slow
+        .blockers
+        .iter()
+        .filter(|b| b.kind.contains("Sleep") && !["WindowServer", "rcd", "coreaudiod"].contains(&b.process.as_str()))
+        .map(|b| b.process.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if !blockers.is_empty() {
+        v.push((Level::Info, format!("Keeping the Mac awake: {}.", blockers.join(", "))));
+    }
+    if let Some(d) = slow.power.display_sleep_battery.filter(|&d| d == 0 || d > 15) {
+        let when = if d == 0 { "never".into() } else { format!("after {d} min") };
+        v.push((Level::Info, format!("On battery the screen turns off {when}; 5 min saves battery.")));
+    }
+
+    // Disk.
+    if let Some(d) = &slow.disk {
+        let free = gb(d.avail);
+        if free < 30.0 {
+            v.push((Level::Bad, format!("Disk almost full: {free:.0} GB free. Run `diskclean clean`.")));
+        } else if free < 60.0 {
+            v.push((Level::Warn, format!("Disk getting full: {free:.0} GB free.")));
+        }
+    }
+    for s in &slow.spots {
+        if let Some(b) = s.before {
+            if s.bytes > b + (2 << 30) {
+                v.push((Level::Info, format!("{} grew {:.1} GB since the last report.", s.label, gb(s.bytes - b))));
+            }
+        }
+    }
+    v.sort_by_key(|(l, _)| *l);
+    v
+}
