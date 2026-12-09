@@ -6,6 +6,7 @@ mod gui;
 mod history;
 mod monitor;
 mod paths;
+mod record;
 mod report;
 mod scan;
 mod sys;
@@ -48,6 +49,9 @@ USAGE
   diskclean sys               One plain-text snapshot of the same, with top apps.
       -n N                    apps per section (default 5)
 
+  diskclean record --install  Record one sample a minute in the background (launchd)
+                              and send alerts. --uninstall stops it, --status shows it.
+  diskclean alerts [on|off|test]   List recent alerts, or turn them on/off.
 
 OPTIONS
   --no-color                  plain output
@@ -87,6 +91,8 @@ fn main() -> ExitCode {
         "live" | "l" => tui::run(rest),
         "app" | "a" => gui::run(rest),
         "sys" => sysreport::run(rest),
+        "record" => record::run(rest),
+        "alerts" => record::alerts(rest),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())
