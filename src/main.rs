@@ -3,6 +3,7 @@ mod cli;
 mod docker;
 mod fmt;
 mod history;
+mod monitor;
 mod paths;
 mod report;
 mod scan;

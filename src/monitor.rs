@@ -1,0 +1,800 @@
+//! Live system data for `diskclean live` and `diskclean sys`.
+//!
+//! Fast data (CPU, memory, processes, network, disk I/O) comes from `sysinfo` on
+//! every `refresh`. Slower macOS sources (vm_stat, battery, energy impact, Docker,
+//! power settings, watched folder sizes) run in background threads and land in
+//! `Slow`, so the screen never waits on them. This module has no screen code, so
+//! a desktop front end can reuse it as is (some fields are only for that).
+#![allow(dead_code)]
+
+use crate::{history, paths, scan, sys};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+
+pub const HISTORY: usize = 600;
+
+#[derive(Clone, Debug, Default)]
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub app: String,
+    pub exe: String,
+    pub cpu: f32,
+    pub mem: u64,
+    /// Bytes per second read from and written to disk.
+    pub read: u64,
+    pub write: u64,
+    /// Energy impact as `top -o power` reports it (same scale as Activity Monitor).
+    pub energy: f32,
+    /// Network bytes per second (only while the network view is open).
+    pub net_in: u64,
+    pub net_out: u64,
+    pub runtime: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct App {
+    pub name: String,
+    pub procs: usize,
+    pub pids: Vec<u32>,
+    pub cpu: f32,
+    pub mem: u64,
+    pub read: u64,
+    pub write: u64,
+    pub energy: f32,
+    pub net_in: u64,
+    pub net_out: u64,
+}
+
+/// Memory split the way Activity Monitor shows it.
+#[derive(Clone, Debug, Default)]
+pub struct VmMem {
+    pub app: u64,
+    pub wired: u64,
+    pub compressed: u64,
+    pub cached: u64,
+    pub free: u64,
+    pub swapins: u64,
+    pub swapouts: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Battery {
+    pub percent: u32,
+    /// Full charge capacity as a share of the design capacity.
+    pub health: Option<u32>,
+    pub cycles: u32,
+    pub on_ac: bool,
+    pub charging: bool,
+    pub full: bool,
+    /// Watts into (+) or out of (-) the battery.
+    pub watts: f64,
+    /// Minutes, when macOS has an estimate.
+    pub to_empty: Option<u32>,
+    pub to_full: Option<u32>,
+    pub adapter_w: Option<u32>,
+    pub adapter: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Blocker {
+    pub pid: u32,
+    pub process: String,
+    pub kind: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Container {
+    pub name: String,
+    pub cpu: f32,
+    pub mem: String,
+    pub mem_pct: f32,
+    pub net: String,
+    pub block: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DockerInfo {
+    pub running: bool,
+    pub vm_cpus: Option<u32>,
+    pub vm_mem: Option<u64>,
+    pub containers: Vec<Container>,
+    pub df: Vec<crate::docker::Row>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SpotSize {
+    pub label: String,
+    pub path: String,
+    pub hint: String,
+    pub bytes: u64,
+    pub newest: i64,
+    /// Size at the last `diskclean report` run.
+    pub before: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Power {
+    pub low_power_battery: Option<bool>,
+    pub display_sleep_battery: Option<u32>,
+    pub thermal: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Slow {
+    pub vm: Option<VmMem>,
+    /// 1 normal, 2 warning, 4 critical.
+    pub pressure: i32,
+    pub battery: Option<Battery>,
+    pub energy: HashMap<u32, f32>,
+    pub net: HashMap<u32, (u64, u64)>,
+    pub blockers: Vec<Blocker>,
+    pub power: Power,
+    pub docker: Option<DockerInfo>,
+    pub disk: Option<sys::Disk>,
+    pub spots: Vec<SpotSize>,
+    pub spots_at: Option<i64>,
+    pub spots_scanning: bool,
+    pub last_report: Option<i64>,
+}
+
+/// Rolling history for the graphs, newest last.
+#[derive(Default)]
+pub struct History {
+    pub cpu: VecDeque<u64>,
+    pub mem: VecDeque<u64>,
+    pub net_in: VecDeque<u64>,
+    pub net_out: VecDeque<u64>,
+    pub read: VecDeque<u64>,
+    pub write: VecDeque<u64>,
+    /// Battery power in deciwatts, in or out (see `Battery::watts` for direction).
+    pub drain: VecDeque<u64>,
+}
+
+fn push(q: &mut VecDeque<u64>, v: u64) {
+    if q.len() == HISTORY {
+        q.pop_front();
+    }
+    q.push_back(v);
+}
+
+#[derive(Default)]
+pub struct Snap {
+    pub host: String,
+    pub cpu_brand: String,
+    pub cpu: f32,
+    pub cores: Vec<f32>,
+    pub load: [f64; 3],
+    pub uptime: u64,
+    pub mem_total: u64,
+    pub mem_used: u64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    pub net_in: u64,
+    pub net_out: u64,
+    pub read: u64,
+    pub write: u64,
+    pub procs: Vec<Proc>,
+    pub apps: Vec<App>,
+}
+
+/// Shared switches the screen flips so the background threads only do costly work when needed.
+#[derive(Default)]
+pub struct Wants {
+    pub net: AtomicBool,
+    pub rescan: AtomicBool,
+    pub stop: AtomicBool,
+}
+
+pub struct Monitor {
+    sys: System,
+    nets: Networks,
+    last: Instant,
+    pub slow: Arc<Mutex<Slow>>,
+    pub wants: Arc<Wants>,
+    pub snap: Snap,
+    pub hist: History,
+}
+
+impl Monitor {
+    /// Starts the background collectors. `background` false runs none (for one-shot use).
+    pub fn new(background: bool) -> Result<Monitor, String> {
+        let sys = System::new().map_err(|e| format!("cannot read system data: {e}"))?;
+        let nets = Networks::new_with_refreshed_list().map_err(|e| format!("cannot read network data: {e}"))?;
+        let slow = Arc::new(Mutex::new(Slow::default()));
+        let wants = Arc::new(Wants::default());
+        if background {
+            if let Some((t, spots)) = load_spot_cache() {
+                let mut s = slow.lock().unwrap();
+                s.spots = spots;
+                s.spots_at = Some(t);
+                s.last_report = history::last().map(|h| h.time);
+            }
+            spawn_workers(&slow, &wants);
+        }
+        let mut m = Monitor { sys, nets, last: Instant::now(), slow, wants, snap: Snap::default(), hist: History::default() };
+        m.snap.host = System::host_name().unwrap_or_default();
+        m.refresh();
+        Ok(m)
+    }
+
+    pub fn refresh(&mut self) {
+        let secs = self.last.elapsed().as_secs_f64().max(0.2);
+        self.last = Instant::now();
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_memory().with_cpu().with_disk_usage().with_exe(UpdateKind::OnlyIfNotSet),
+        );
+        self.nets.refresh(true);
+
+        let s = &mut self.snap;
+        s.cpu = self.sys.global_cpu_usage();
+        s.cores = self.sys.cpus().iter().map(|c| c.usage()).collect();
+        if s.cpu_brand.is_empty() {
+            s.cpu_brand = self.sys.cpus().first().map(|c| c.brand().to_string()).unwrap_or_default();
+        }
+        if let Ok(l) = System::load_average() {
+            s.load = [l.one, l.five, l.fifteen];
+        }
+        s.uptime = System::uptime().unwrap_or(0);
+        s.mem_total = self.sys.total_memory();
+        s.swap_total = self.sys.total_swap();
+        s.swap_used = self.sys.used_swap();
+
+        let (mut rx, mut tx) = (0u64, 0u64);
+        for (name, d) in self.nets.iter() {
+            if !name.to_string_lossy().starts_with("lo") {
+                rx += d.received();
+                tx += d.transmitted();
+            }
+        }
+        s.net_in = (rx as f64 / secs) as u64;
+        s.net_out = (tx as f64 / secs) as u64;
+
+        let slow = self.slow.lock().unwrap();
+        s.mem_used = match &slow.vm {
+            Some(v) => v.app + v.wired + v.compressed,
+            None => self.sys.used_memory(),
+        };
+        s.procs = self
+            .sys
+            .processes()
+            .values()
+            .filter(|p| p.thread_kind().is_none())
+            .map(|p| {
+                let pid = p.pid().as_u32();
+                let name = p.name().to_string_lossy().to_string();
+                let mut du = p.disk_usage();
+                // The first sample of a process holds its lifetime totals, not a rate.
+                if du.read_bytes == du.total_read_bytes && du.written_bytes == du.total_written_bytes {
+                    du.read_bytes = 0;
+                    du.written_bytes = 0;
+                }
+                let (ni, no) = slow.net.get(&pid).copied().unwrap_or((0, 0));
+                Proc {
+                    pid,
+                    ppid: p.parent().map_or(0, |x| x.as_u32()),
+                    app: app_name(&name, p.exe()),
+                    exe: p.exe().map(|e| e.display().to_string()).unwrap_or_default(),
+                    name,
+                    cpu: p.cpu_usage(),
+                    mem: p.memory(),
+                    read: (du.read_bytes as f64 / secs) as u64,
+                    write: (du.written_bytes as f64 / secs) as u64,
+                    energy: slow.energy.get(&pid).copied().unwrap_or(0.0),
+                    net_in: ni,
+                    net_out: no,
+                    runtime: p.run_time(),
+                }
+            })
+            .collect();
+        let battery_watts = slow.battery.as_ref().map(|b| b.watts);
+        drop(slow);
+
+        s.read = s.procs.iter().map(|p| p.read).sum();
+        s.write = s.procs.iter().map(|p| p.write).sum();
+        s.apps = group(&s.procs);
+
+        let h = &mut self.hist;
+        push(&mut h.cpu, s.cpu.round() as u64);
+        push(&mut h.mem, if s.mem_total > 0 { s.mem_used * 100 / s.mem_total } else { 0 });
+        push(&mut h.net_in, s.net_in);
+        push(&mut h.net_out, s.net_out);
+        push(&mut h.read, s.read);
+        push(&mut h.write, s.write);
+        push(&mut h.drain, battery_watts.map_or(0, |w| (w.abs() * 10.0) as u64));
+    }
+
+    /// Sends SIGTERM to the given processes. Returns how many accepted it.
+    pub fn terminate(&self, pids: &[u32]) -> usize {
+        pids.iter()
+            .filter(|&&pid| {
+                self.sys.process(Pid::from_u32(pid)).and_then(|p| p.kill_with(Signal::Term)).unwrap_or(false)
+            })
+            .count()
+    }
+
+    /// Runs every slow collector once, in this thread (for `diskclean sys`).
+    pub fn collect_once(&mut self) {
+        let vm = vm_stat();
+        let pressure = pressure();
+        let battery = battery();
+        let energy = energy();
+        let blockers = blockers();
+        let power = power();
+        let disk = sys::disk();
+        {
+            let mut s = self.slow.lock().unwrap();
+            s.vm = vm;
+            s.pressure = pressure;
+            s.battery = battery;
+            s.energy = energy;
+            s.blockers = blockers;
+            s.power = power;
+            s.disk = disk;
+        }
+        let docker = docker_info(true);
+        self.slow.lock().unwrap().docker = docker;
+        self.refresh();
+    }
+}
+
+/// Top-level app a process belongs to: the outermost `.app` bundle in its path.
+pub fn app_name(name: &str, exe: Option<&Path>) -> String {
+    if let Some(p) = exe {
+        let s = p.to_string_lossy();
+        if let Some(i) = s.find(".app/") {
+            let pre = &s[..i];
+            let app = &pre[pre.rfind('/').map_or(0, |j| j + 1)..];
+            return match app {
+                "claude" => "Claude Code".to_string(),
+                _ => app.to_string(),
+            };
+        }
+    }
+    if name == "com.apple.Virtualization.VirtualMachine" {
+        return "Virtual machines (Docker, Claude)".to_string();
+    }
+    if name.starts_with("python") || name.starts_with("Python") {
+        return "Python".to_string();
+    }
+    if name.starts_with("com.docker") || name == "vpnkit" || name.starts_with("docker") {
+        return "Docker".to_string();
+    }
+    if name == "node" || name == "rustc" || name == "cargo" || name == "zsh" || name == "bash" {
+        return name.to_string();
+    }
+    name.to_string()
+}
+
+pub fn group(procs: &[Proc]) -> Vec<App> {
+    let mut m: HashMap<&str, App> = HashMap::new();
+    for p in procs {
+        let a = m.entry(p.app.as_str()).or_insert_with(|| App { name: p.app.clone(), ..App::default() });
+        a.procs += 1;
+        a.pids.push(p.pid);
+        a.cpu += p.cpu;
+        a.mem += p.mem;
+        a.read += p.read;
+        a.write += p.write;
+        a.energy += p.energy;
+        a.net_in += p.net_in;
+        a.net_out += p.net_out;
+    }
+    m.into_values().collect()
+}
+
+/// Processes of an app whose parent is outside it (quitting these ends the app).
+pub fn roots(procs: &[Proc], app: &App) -> Vec<u32> {
+    let set: HashSet<u32> = app.pids.iter().copied().collect();
+    procs.iter().filter(|p| set.contains(&p.pid) && !set.contains(&p.ppid)).map(|p| p.pid).collect()
+}
+
+// ---------------------------------------------------------------- workers
+
+fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
+    let every = |slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>, period: Duration, wake: bool, f: fn(&Mutex<Slow>, &Wants)| {
+        let slow = Arc::clone(slow);
+        let wants = Arc::clone(wants);
+        std::thread::spawn(move || {
+            while !wants.stop.load(Relaxed) {
+                let t = Instant::now();
+                f(&slow, &wants);
+                let rest = period.saturating_sub(t.elapsed());
+                // Sleep in short steps so a rescan request or stop is noticed quickly.
+                let until = Instant::now() + rest;
+                while Instant::now() < until && !wants.stop.load(Relaxed) && !(wake && wants.rescan.load(Relaxed)) {
+                    std::thread::sleep(Duration::from_millis(200).min(until - Instant::now()));
+                }
+            }
+        });
+    };
+    every(slow, wants, Duration::from_secs(2), false, |s, _| {
+        let vm = vm_stat();
+        let p = pressure();
+        let mut s = s.lock().unwrap();
+        s.vm = vm;
+        s.pressure = p;
+    });
+    every(slow, wants, Duration::from_secs(5), false, |s, _| {
+        let b = battery();
+        s.lock().unwrap().battery = b;
+    });
+    every(slow, wants, Duration::from_secs(15), false, |s, _| {
+        let b = blockers();
+        let p = power();
+        let d = sys::disk();
+        let mut s = s.lock().unwrap();
+        s.blockers = b;
+        s.power = p;
+        s.disk = d;
+    });
+    // `top -l 2` costs about 0.8 s of CPU, so keep it at one run per 10 s.
+    every(slow, wants, Duration::from_secs(10), false, |s, _| {
+        let e = energy();
+        s.lock().unwrap().energy = e;
+    });
+    // `nettop` is the costliest source: only run it while the network view is open.
+    every(slow, wants, Duration::from_secs(4), false, |s, w| {
+        if w.net.load(Relaxed) {
+            let n = nettop();
+            s.lock().unwrap().net = n;
+        } else {
+            s.lock().unwrap().net.clear();
+        }
+    });
+    every(slow, wants, Duration::from_secs(10), false, |s, _| {
+        let full = s.lock().unwrap().docker.as_ref().is_none_or(|d| d.df.is_empty());
+        let d = docker_info(full || sys::now() % 60 < 10);
+        let mut s = s.lock().unwrap();
+        // Keep the slow `docker system df` rows between full runs.
+        let keep = s.docker.as_ref().map(|d| d.df.clone()).unwrap_or_default();
+        s.docker = d.map(|mut d| {
+            if d.df.is_empty() {
+                d.df = keep;
+            }
+            d
+        });
+    });
+    // Watched folder sizes are costly to measure: only when the Disk view asks.
+    every(slow, wants, Duration::from_secs(3600), true, |s, w| {
+        if !w.rescan.swap(false, Relaxed) {
+            return;
+        }
+        s.lock().unwrap().spots_scanning = true;
+        let spots = spot_sizes();
+        save_spot_cache(&spots);
+        let last = history::last().map(|h| h.time);
+        let mut s = s.lock().unwrap();
+        s.spots = spots;
+        s.spots_at = Some(sys::now());
+        s.spots_scanning = false;
+        s.last_report = last;
+    });
+}
+
+// ---------------------------------------------------------------- sources
+
+fn vm_stat() -> Option<VmMem> {
+    let out = sys::run("vm_stat", &[], Duration::from_secs(5))?;
+    let page: u64 = out
+        .lines()
+        .next()
+        .and_then(|l| l.split("page size of ").nth(1))
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(16384);
+    let mut v: HashMap<&str, u64> = HashMap::new();
+    for l in out.lines().skip(1) {
+        if let Some((k, n)) = l.split_once(':') {
+            if let Ok(n) = n.trim().trim_end_matches('.').parse::<u64>() {
+                v.insert(k.trim().trim_matches('"'), n);
+            }
+        }
+    }
+    let g = |k: &str| v.get(k).copied().unwrap_or(0);
+    Some(VmMem {
+        app: g("Anonymous pages").saturating_sub(g("Pages purgeable")) * page,
+        wired: g("Pages wired down") * page,
+        compressed: g("Pages occupied by compressor") * page,
+        cached: (g("File-backed pages") + g("Pages purgeable")) * page,
+        free: g("Pages free") * page,
+        swapins: g("Swapins"),
+        swapouts: g("Swapouts"),
+    })
+}
+
+fn pressure() -> i32 {
+    sys::run("sysctl", &["-n", "kern.memorystatus_vm_pressure_level"], Duration::from_secs(3))
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Value after `"Key" = ` or `"Key"=` in ioreg output.
+fn ioreg_val<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\"");
+    let mut from = 0;
+    while let Some(i) = text[from..].find(&pat) {
+        let rest = text[from + i + pat.len()..].trim_start();
+        if let Some(r) = rest.strip_prefix('=') {
+            let r = r.trim_start();
+            let end = r.find(|c: char| c == ',' || c == '}' || c == '\n' || c == ')').unwrap_or(r.len());
+            return Some(r[..end].trim());
+        }
+        from += i + pat.len();
+    }
+    None
+}
+
+pub fn battery() -> Option<Battery> {
+    let out = sys::run("ioreg", &["-rn", "AppleSmartBattery"], Duration::from_secs(5))?;
+    let num = |k: &str| ioreg_val(&out, k).and_then(|v| v.parse::<u64>().ok());
+    let yes = |k: &str| ioreg_val(&out, k) == Some("Yes");
+    let percent = num("CurrentCapacity")? as u32;
+    let health = match (num("AppleRawMaxCapacity"), num("DesignCapacity")) {
+        (Some(m), Some(d)) if d > 0 => Some((m * 100 / d) as u32),
+        _ => None,
+    };
+    let volts = num("Voltage").unwrap_or(0) as f64 / 1000.0;
+    // ioreg prints the signed current as an unsigned 64-bit number.
+    let amps = num("InstantAmperage").or(num("Amperage")).map_or(0, |a| a as i64) as f64 / 1000.0;
+    let mins = |k: &str| num(k).filter(|&m| m > 0 && m < 65535).map(|m| m as u32);
+    let adapter = out
+        .find("\"AdapterDetails\"")
+        .map(|i| &out[i..])
+        .map(|a| &a[..a.find('}').unwrap_or(a.len())])
+        .unwrap_or("");
+    let on_ac = yes("ExternalConnected");
+    let watts = volts * amps;
+    // IsCharging can lag; power flowing in on AC is charging.
+    let charging = yes("IsCharging") || (on_ac && watts > 0.5);
+    Some(Battery {
+        percent,
+        health,
+        cycles: num("CycleCount").unwrap_or(0) as u32,
+        on_ac,
+        charging,
+        full: yes("FullyCharged"),
+        watts,
+        to_empty: if on_ac { None } else { mins("AvgTimeToEmpty").or(mins("TimeRemaining")) },
+        to_full: if charging { mins("AvgTimeToFull") } else { None },
+        adapter_w: if on_ac { ioreg_val(adapter, "Watts").and_then(|w| w.parse().ok()) } else { None },
+        adapter: if on_ac {
+            ioreg_val(adapter, "Name").map(|n| n.trim_matches('"').trim().to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        },
+    })
+}
+
+/// Energy impact per pid from `top`, which can see every user's processes.
+fn energy() -> HashMap<u32, f32> {
+    let Some(out) = sys::run("top", &["-l", "2", "-s", "1", "-n", "40", "-o", "power", "-stats", "pid,power"], Duration::from_secs(10))
+    else {
+        return HashMap::new();
+    };
+    let mut m = HashMap::new();
+    let mut headers = 0;
+    for l in out.lines() {
+        if l.starts_with("PID") {
+            headers += 1;
+            continue;
+        }
+        if headers < 2 {
+            continue;
+        }
+        let mut f = l.split_whitespace();
+        if let (Some(Ok(pid)), Some(Ok(p))) = (f.next().map(str::parse::<u32>), f.next().map(str::parse::<f32>)) {
+            m.insert(pid, p);
+        }
+    }
+    m
+}
+
+/// Network bytes per second per pid, from the second `nettop` sample.
+fn nettop() -> HashMap<u32, (u64, u64)> {
+    let Some(out) = sys::run("nettop", &["-P", "-L", "2", "-d", "-s", "1", "-x", "-J", "bytes_in,bytes_out"], Duration::from_secs(8))
+    else {
+        return HashMap::new();
+    };
+    let last = out.rsplit(",bytes_in,bytes_out,").next().unwrap_or("");
+    let mut m = HashMap::new();
+    for l in last.lines() {
+        let f: Vec<&str> = l.split(',').collect();
+        if f.len() < 3 {
+            continue;
+        }
+        let Some(pid) = f[0].rsplit('.').next().and_then(|p| p.parse::<u32>().ok()) else { continue };
+        let (i, o) = (f[1].parse().unwrap_or(0), f[2].parse().unwrap_or(0));
+        let e = m.entry(pid).or_insert((0, 0));
+        e.0 += i;
+        e.1 += o;
+    }
+    m
+}
+
+/// What keeps the Mac awake, from `pmset -g assertions`.
+fn blockers() -> Vec<Blocker> {
+    let Some(out) = sys::run("pmset", &["-g", "assertions"], Duration::from_secs(5)) else { return Vec::new() };
+    let keep = ["PreventUserIdleSystemSleep", "PreventSystemSleep", "NoIdleSleepAssertion", "PreventUserIdleDisplaySleep", "NoDisplaySleepAssertion"];
+    let mut v = Vec::new();
+    for l in out.lines() {
+        let l = l.trim();
+        let Some(rest) = l.strip_prefix("pid ") else { continue };
+        let Some((pid, rest)) = rest.split_once('(') else { continue };
+        let Some((process, rest)) = rest.split_once(')') else { continue };
+        let Some(kind) = keep.iter().find(|k| rest.contains(*k)) else { continue };
+        if process == "powerd" {
+            continue; // "prevent sleep while display is on" is normal
+        }
+        let reason = rest.split("named: ").nth(1).unwrap_or("").trim().trim_matches('"').to_string();
+        v.push(Blocker { pid: pid.parse().unwrap_or(0), process: process.to_string(), kind: kind.to_string(), reason });
+    }
+    v
+}
+
+fn power() -> Power {
+    let mut p = Power::default();
+    if let Some(out) = sys::run("pmset", &["-g", "custom"], Duration::from_secs(5)) {
+        let mut in_batt = false;
+        for l in out.lines() {
+            if !l.starts_with(' ') {
+                in_batt = l.starts_with("Battery Power");
+                continue;
+            }
+            if !in_batt {
+                continue;
+            }
+            let mut f = l.split_whitespace();
+            match (f.next(), f.next().and_then(|v| v.parse::<u32>().ok())) {
+                (Some("lowpowermode"), Some(v)) => p.low_power_battery = Some(v == 1),
+                (Some("displaysleep"), Some(v)) => p.display_sleep_battery = Some(v),
+                _ => {}
+            }
+        }
+    }
+    if let Some(out) = sys::run("pmset", &["-g", "therm"], Duration::from_secs(5)) {
+        p.thermal = out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("Note: No ") && !l.contains("Thermal Warning Level") && !l.contains("Performance Warning Level"))
+            .map(str::to_string)
+            .collect();
+    }
+    p
+}
+
+fn json_field(line: &str, key: &str) -> String {
+    let pat = format!("\"{key}\":\"");
+    line.find(&pat)
+        .map(|i| &line[i + pat.len()..])
+        .and_then(|r| r.find('"').map(|j| r[..j].to_string()))
+        .unwrap_or_default()
+}
+
+fn docker_info(with_df: bool) -> Option<DockerInfo> {
+    if !sys::running("com.docker.backend") && !sys::running("Docker") {
+        return Some(DockerInfo::default());
+    }
+    let info = sys::run("docker", &["info", "--format", "{{.NCPU}} {{.MemTotal}}"], Duration::from_secs(10));
+    let Some(info) = info else { return Some(DockerInfo::default()) };
+    let mut f = info.split_whitespace();
+    let mut d = DockerInfo {
+        running: true,
+        vm_cpus: f.next().and_then(|v| v.parse().ok()),
+        vm_mem: f.next().and_then(|v| v.parse().ok()),
+        ..DockerInfo::default()
+    };
+    if let Some(out) = sys::run("docker", &["stats", "--no-stream", "--format", "{{json .}}"], Duration::from_secs(15)) {
+        d.containers = out
+            .lines()
+            .filter(|l| l.contains('{'))
+            .map(|l| Container {
+                name: json_field(l, "Name"),
+                cpu: json_field(l, "CPUPerc").trim_end_matches('%').parse().unwrap_or(0.0),
+                mem: json_field(l, "MemUsage"),
+                mem_pct: json_field(l, "MemPerc").trim_end_matches('%').parse().unwrap_or(0.0),
+                net: json_field(l, "NetIO"),
+                block: json_field(l, "BlockIO"),
+            })
+            .collect();
+        d.containers.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+    }
+    if with_df {
+        d.df = crate::docker::usage().unwrap_or_default();
+    }
+    Some(d)
+}
+
+fn spot_sizes() -> Vec<SpotSize> {
+    let spots = paths::spots();
+    let roots: Vec<_> = spots.iter().map(|s| s.path.clone()).collect();
+    let stats = scan::measure_with(&roots, 4, true);
+    let before = history::last().map(|h| h.values).unwrap_or_default();
+    let mut v: Vec<SpotSize> = spots
+        .iter()
+        .zip(stats)
+        .map(|(sp, st)| {
+            let key = format!("spot:{}", sys::short(&sp.path));
+            SpotSize {
+                label: sp.label.clone(),
+                path: sys::short(&sp.path),
+                hint: sp.hint.clone(),
+                bytes: st.bytes,
+                newest: st.newest,
+                before: before.get(&key).copied(),
+            }
+        })
+        .collect();
+    v.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    v
+}
+
+/// Watched folder sizes are slow to measure, so the last result is kept on disk.
+fn spot_cache_file() -> std::path::PathBuf {
+    sys::home().join(".local/share/diskclean/spots.tsv")
+}
+
+fn save_spot_cache(spots: &[SpotSize]) {
+    let mut text = format!("{}\n", sys::now());
+    for s in spots {
+        let clean = |v: &str| v.replace(['\t', '\n'], " ");
+        text.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            s.bytes,
+            s.newest,
+            s.before.map_or(-1, |b| b as i64),
+            clean(&s.label),
+            clean(&s.path),
+            clean(&s.hint)
+        ));
+    }
+    let f = spot_cache_file();
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(f, text);
+}
+
+fn load_spot_cache() -> Option<(i64, Vec<SpotSize>)> {
+    let text = std::fs::read_to_string(spot_cache_file()).ok()?;
+    let mut lines = text.lines();
+    let t: i64 = lines.next()?.trim().parse().ok()?;
+    let spots = lines
+        .filter_map(|l| {
+            let f: Vec<&str> = l.splitn(6, '\t').collect();
+            if f.len() < 6 {
+                return None;
+            }
+            let before: i64 = f[2].parse().ok()?;
+            Some(SpotSize {
+                bytes: f[0].parse().ok()?,
+                newest: f[1].parse().ok()?,
+                before: (before >= 0).then_some(before as u64),
+                label: f[3].to_string(),
+                path: f[4].to_string(),
+                hint: f[5].to_string(),
+            })
+        })
+        .collect();
+    Some((t, spots))
+}
+
+/// Asks for a new folder measurement when there is none or it is over 30 minutes old.
+pub fn want_spots(m: &Monitor) {
+    let s = m.slow.lock().unwrap();
+    if !s.spots_scanning && s.spots_at.is_none_or(|t| sys::now() - t > 1800) {
+        m.wants.rescan.store(true, Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------- insights
