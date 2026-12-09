@@ -337,8 +337,8 @@ fn draw(f: &mut Frame, ui: &mut Ui) {
         2 => procs(f, body, ui),
         3 => power(f, body, ui, &slow),
         4 => network(f, body, ui),
-        5 => {}
-        _ => {}
+        5 => docker(f, body, ui, &slow),
+        _ => disk(f, body, ui, &slow),
     }
     drop(slow);
 
@@ -815,4 +815,146 @@ fn network(f: &mut Frame, area: Rect, ui: &mut Ui) {
     let title = if rows.is_empty() { "Network by app (measuring, updates every 5 s)".to_string() } else { "Network by app (updates every 5 s)".to_string() };
     ui.rows = list.iter().filter(|a| a.net_in + a.net_out > 0 || ui.sort == Sort::Name).map(|a| (a.name.clone(), monitor::roots(&s.procs, a))).collect();
     table(f, rest, &title, &["App", "Download", "Upload", "CPU"], rows, &[Constraint::Min(20), Constraint::Length(12), Constraint::Length(12), Constraint::Length(6)], &mut ui.table);
+}
+
+fn docker(f: &mut Frame, area: Rect, ui: &mut Ui, slow: &Slow) {
+    let Some(d) = slow.docker.as_ref() else {
+        f.render_widget(Paragraph::new(dim("Checking Docker…")).block(panel("Docker")), area);
+        return;
+    };
+    if !d.running {
+        f.render_widget(Paragraph::new("Docker is not running.").block(panel("Docker")), area);
+        return;
+    }
+    let [top, mid, bot] = Layout::vertical([Constraint::Length(5), Constraint::Min(5), Constraint::Length(8)]).areas(area);
+    let vm = ui.mon.snap.apps.iter().find(|a| a.name.starts_with("Virtual machines"));
+    let lines = vec![
+        Line::from(vec![
+            dim("VM limits   "),
+            Span::raw(format!("{} CPUs, {}", d.vm_cpus.map_or("?".into(), |c| c.to_string()), d.vm_mem.map_or("?".into(), gb))),
+            dim("   (Docker Desktop > Settings > Resources)"),
+        ]),
+        Line::from(vec![
+            dim("VM on the Mac now   "),
+            Span::styled(vm.map_or("?".into(), |v| format!("{:.0}% CPU ({:.1} cores)", v.cpu, v.cpu / 100.0)), Style::new().fg(heat(vm.map_or(0.0, |v| v.cpu as f64 / 4.0)))),
+            Span::raw(vm.map_or(String::new(), |v| format!(",  {} memory", gb(v.mem)))),
+        ]),
+        Line::from(dim("Includes every virtual machine (Docker and Claude's Cowork VM).")),
+    ];
+    f.render_widget(Paragraph::new(lines).block(panel("Docker VM")), top);
+
+    let rows: Vec<Row> = d
+        .containers
+        .iter()
+        .map(|c| {
+            Row::new(vec![
+                Cell::from(c.name.clone()),
+                Cell::from(Line::from(format!("{:.1}%", c.cpu)).right_aligned()).style(Style::new().fg(heat(c.cpu as f64 / 4.0))),
+                Cell::from(Line::from(c.mem.clone()).right_aligned()),
+                Cell::from(Line::from(c.net.clone()).right_aligned()),
+                Cell::from(Line::from(c.block.clone()).right_aligned()),
+            ])
+        })
+        .collect();
+    ui.rows = Vec::new();
+    let title = format!("Running containers ({})", d.containers.len());
+    table(
+        f,
+        mid,
+        &title,
+        &["Container", "CPU", "Memory", "Net in / out", "Disk read / write"],
+        rows,
+        &[Constraint::Min(20), Constraint::Length(9), Constraint::Length(22), Constraint::Length(20), Constraint::Length(20)],
+        &mut ui.table,
+    );
+
+    let rows: Vec<Row> = d
+        .df
+        .iter()
+        .map(|r| {
+            Row::new(vec![
+                Cell::from(r.kind.clone()),
+                Cell::from(Line::from(size(r.size)).right_aligned()),
+                Cell::from(Line::from(format!("{} total, {} in use", r.count, r.active)).right_aligned()).style(Style::new().fg(Color::DarkGray)),
+                Cell::from(Line::from(if r.reclaimable > 0 { size(r.reclaimable) } else { "·".into() }).right_aligned()).style(Style::new().fg(Color::Yellow)),
+            ])
+        })
+        .collect();
+    f.render_widget(
+        Table::new(rows, [Constraint::Min(14), Constraint::Length(10), Constraint::Length(24), Constraint::Length(12)])
+            .header(Row::new(["Disk use", "Size", "", "Can free"]).style(Style::new().fg(ACCENT).bold()))
+            .block(panel("Docker disk use · free it with `diskclean clean --only docker-cache`")),
+        bot,
+    );
+}
+
+fn disk(f: &mut Frame, area: Rect, ui: &mut Ui, slow: &Slow) {
+    let [top, mid, bot] = Layout::vertical([Constraint::Length(6), Constraint::Min(6), Constraint::Length(9)]).areas(area);
+    let [a, b] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(top);
+    disk_panel(f, a, ui, slow);
+    let s = &ui.mon.snap;
+    let block = panel("Disk activity");
+    let inner = block.inner(b);
+    f.render_widget(block, b);
+    let [t, g] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+    f.render_widget(Line::from(vec![dim("read "), Span::styled(rate(s.read), Style::new().fg(Color::Green)), dim("   write "), Span::styled(rate(s.write), Style::new().fg(Color::Blue))]), t);
+    spark(f, g, &ui.mon.hist.read, None, Color::Green);
+
+    let now = sys::now();
+    let rows: Vec<Row> = slow
+        .spots
+        .iter()
+        .map(|sp| {
+            let (chg, c) = match sp.before {
+                Some(b) if sp.bytes > b + (100 << 20) => (format!("+{}", size(sp.bytes - b)), Color::Red),
+                Some(b) if b > sp.bytes + (100 << 20) => (format!("-{}", size(b - sp.bytes)), Color::Green),
+                Some(_) => ("·".into(), Color::DarkGray),
+                None => ("".into(), Color::DarkGray),
+            };
+            Row::new(vec![
+                Cell::from(sp.label.clone()),
+                Cell::from(Line::from(size(sp.bytes)).right_aligned()).style(Style::new().bold()),
+                Cell::from(Line::from(chg).right_aligned()).style(Style::new().fg(c)),
+                Cell::from(Line::from(if sp.newest > 0 { crate::fmt::age(now - sp.newest) } else { "".into() }).right_aligned()).style(Style::new().fg(Color::DarkGray)),
+                Cell::from(sp.hint.clone()).style(Style::new().fg(Color::DarkGray)),
+            ])
+        })
+        .collect();
+    let when = if slow.spots_scanning {
+        "measuring…".to_string()
+    } else {
+        slow.spots_at.map(|t| format!("measured {}", crate::fmt::ago(now - t))).unwrap_or("measuring, 1 to 3 min…".into())
+    };
+    let since = slow.last_report.map(|t| format!(" · change since report {}", crate::fmt::ago(now - t))).unwrap_or_default();
+    ui.rows = Vec::new();
+    table(
+        f,
+        mid,
+        &format!("Watched places ({when}{since})"),
+        &["Place", "Size", "Change", "Last write", "How to free"],
+        rows,
+        &[Constraint::Min(24), Constraint::Length(10), Constraint::Length(10), Constraint::Length(11), Constraint::Min(20)],
+        &mut ui.table,
+    );
+
+    let mut writers: Vec<App> = s.apps.iter().filter(|a| a.read + a.write > 0).cloned().collect();
+    sort_apps(&mut writers, Sort::Disk);
+    let rows: Vec<Row> = writers
+        .iter()
+        .take(6)
+        .map(|a| {
+            Row::new(vec![
+                Cell::from(a.name.clone()),
+                Cell::from(Line::from(rate(a.read)).right_aligned()).style(Style::new().fg(Color::Green)),
+                Cell::from(Line::from(rate(a.write)).right_aligned()).style(Style::new().fg(Color::Blue)),
+            ])
+        })
+        .collect();
+    f.render_widget(
+        Table::new(rows, [Constraint::Min(20), Constraint::Length(12), Constraint::Length(12)])
+            .header(Row::new(vec![Cell::from("App"), Cell::from(Line::from("Read").right_aligned()), Cell::from(Line::from("Write").right_aligned())]).style(Style::new().fg(ACCENT).bold()))
+            .block(panel("Busiest disk users now")),
+        bot,
+    );
+    let _ = HISTORY;
 }
