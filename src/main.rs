@@ -2,6 +2,7 @@ mod clean;
 mod cli;
 mod docker;
 mod fmt;
+mod gui;
 mod history;
 mod monitor;
 mod paths;
@@ -42,6 +43,8 @@ USAGE
   diskclean live              Live dashboard: CPU, memory, battery, energy per app,
                               network, Docker, disk. Press ? inside for keys.
       --interval MS           refresh time (default 1000)
+  diskclean app               The same in a desktop window, plus clean buttons.
+                              (Double-clicking diskclean.app opens this too.)
   diskclean sys               One plain-text snapshot of the same, with top apps.
       -n N                    apps per section (default 5)
 
@@ -79,6 +82,7 @@ fn main() -> ExitCode {
         "clean" | "c" => clean::run(rest),
         "history" | "h" => history::show(rest),
         "live" | "l" => tui::run(rest),
+        "app" | "a" => gui::run(rest),
         "sys" => sysreport::run(rest),
         "help" | "-h" | "--help" => {
             print!("{HELP}");

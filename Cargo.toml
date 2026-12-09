@@ -5,6 +5,9 @@ edition = "2021"
 description = "See where disk space goes on macOS and clean it safely"
 
 [dependencies]
+eframe = "0.38"
+egui_extras = "0.38"
+egui_plot = "0.39"
 ratatui = "0.30"
 sysinfo = { version = "0.40", default-features = false, features = ["system", "network"] }
 

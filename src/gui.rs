@@ -1,0 +1,609 @@
+//! `diskclean app`: native desktop window (egui). Uses the same data as `live`.
+
+use crate::fmt::size;
+use crate::monitor::{self, App, Level, Monitor, Proc, Slow};
+use crate::sys;
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
+use egui_extras::{Column, TableBuilder};
+use egui_plot::{Line, Plot, PlotPoints};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const BG: Color32 = Color32::from_rgb(18, 20, 26);
+const CARD: Color32 = Color32::from_rgb(28, 31, 40);
+const LINE: Color32 = Color32::from_rgb(45, 50, 62);
+const ACCENT: Color32 = Color32::from_rgb(90, 200, 230);
+const TEXT: Color32 = Color32::from_rgb(225, 228, 235);
+const MUTED: Color32 = Color32::from_rgb(130, 136, 150);
+const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
+const YELLOW: Color32 = Color32::from_rgb(235, 190, 70);
+const RED: Color32 = Color32::from_rgb(235, 90, 90);
+const BLUE: Color32 = Color32::from_rgb(100, 150, 245);
+const PURPLE: Color32 = Color32::from_rgb(190, 120, 235);
+
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Overview,
+    Apps,
+    Processes,
+    Power,
+    Network,
+    Docker,
+    Disk,
+}
+
+const VIEWS: [(View, &str, &str); 7] = [
+    (View::Overview, "◉", "Overview"),
+    (View::Apps, "▦", "Apps"),
+    (View::Processes, "≡", "Processes"),
+    (View::Power, "⚡", "Power"),
+    (View::Network, "⇅", "Network"),
+    (View::Docker, "◈", "Docker"),
+    (View::Disk, "▤", "Disk"),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    Name,
+    Count,
+    Cpu,
+    Mem,
+    Energy,
+    Read,
+    Write,
+    NetIn,
+    NetOut,
+}
+
+/// A `diskclean` command run from a button, with its output.
+struct Job {
+    title: String,
+    out: Arc<Mutex<String>>,
+    done: Arc<AtomicBool>,
+}
+
+struct Gui {
+    mon: Monitor,
+    view: View,
+    sort: Sort,
+    filter: String,
+    confirm: Option<(String, Vec<u32>)>,
+    /// Title, `diskclean` arguments and explanation of a clean waiting for a yes.
+    confirm_clean: Option<(String, Vec<String>, String)>,
+    job: Option<Job>,
+    last: Instant,
+    paused: bool,
+    shot: Option<(String, Instant, bool)>,
+}
+
+pub fn run(_raw: &[String]) -> Result<(), String> {
+    // Apps started from Finder get a bare PATH; add the usual tool folders so
+    // docker and friends are found.
+    let home = sys::home();
+    let extra = [
+        "/opt/homebrew/bin".to_string(),
+        "/usr/local/bin".to_string(),
+        home.join(".docker/bin").display().to_string(),
+        "/Applications/Docker.app/Contents/Resources/bin".to_string(),
+    ];
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<String> = path.split(':').filter(|p| !p.is_empty()).map(str::to_string).collect();
+    for e in extra {
+        if !parts.contains(&e) {
+            parts.push(e);
+        }
+    }
+    std::env::set_var("PATH", parts.join(":"));
+
+    let mon = Monitor::new(true)?;
+    let view = std::env::var("DISKCLEAN_VIEW").ok().and_then(|v| v.parse::<usize>().ok()).and_then(|i| VIEWS.get(i.wrapping_sub(1))).map_or(View::Overview, |v| v.0);
+    let shot = std::env::var("DISKCLEAN_SHOT").ok().map(|p| (p, Instant::now(), false));
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("diskclean")
+            .with_inner_size([1240.0, 820.0])
+            .with_min_inner_size([920.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "diskclean",
+        opts,
+        Box::new(move |cc| {
+            theme(&cc.egui_ctx);
+            let mut g = Gui {
+                mon,
+                view: View::Overview,
+                sort: Sort::Cpu,
+                filter: String::new(),
+                confirm: None,
+                confirm_clean: None,
+                job: None,
+                last: Instant::now(),
+                paused: false,
+                shot,
+            };
+            g.set_view(view);
+            Ok(Box::new(g))
+        }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn theme(ctx: &egui::Context) {
+    ctx.set_visuals(egui::Visuals::dark());
+    let mut style = (*ctx.global_style()).clone();
+    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    for (t, s) in [
+        (egui::TextStyle::Body, 14.0),
+        (egui::TextStyle::Button, 14.0),
+        (egui::TextStyle::Small, 12.0),
+        (egui::TextStyle::Heading, 22.0),
+        (egui::TextStyle::Monospace, 13.0),
+    ] {
+        if let Some(f) = style.text_styles.get_mut(&t) {
+            f.size = s;
+        }
+    }
+    let v = &mut style.visuals;
+    v.panel_fill = BG;
+    v.window_fill = CARD;
+    v.extreme_bg_color = Color32::from_rgb(14, 16, 20);
+    v.faint_bg_color = Color32::from_rgb(32, 36, 46);
+    v.override_text_color = Some(TEXT);
+    v.selection.bg_fill = Color32::from_rgb(40, 80, 110);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    ctx.set_global_style(style);
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn heat(p: f64) -> Color32 {
+    if p >= 80.0 {
+        RED
+    } else if p >= 50.0 {
+        YELLOW
+    } else {
+        GREEN
+    }
+}
+
+fn gb(b: u64) -> String {
+    format!("{:.1} GB", b as f64 / (1u64 << 30) as f64)
+}
+
+fn rate(b: u64) -> String {
+    if b == 0 {
+        "·".into()
+    } else {
+        format!("{}/s", size(b))
+    }
+}
+
+fn dur(secs: u64) -> String {
+    let (d, h, m) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60);
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn card<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if !title.is_empty() {
+                ui.label(RichText::new(title).size(13.0).color(MUTED).strong());
+                ui.add_space(2.0);
+            }
+            add(ui)
+        })
+        .inner
+}
+
+fn big(ui: &mut Ui, text: impl Into<String>, color: Color32) {
+    ui.label(RichText::new(text).size(30.0).strong().color(color));
+}
+
+fn muted(ui: &mut Ui, text: impl Into<String>) {
+    ui.label(RichText::new(text).color(MUTED));
+}
+
+/// Filled line graph of the last values, newest at the right.
+fn graph(ui: &mut Ui, id: &str, series: &[(&VecDeque<u64>, Color32, f64)], height: f32, ymax: Option<f64>, unit: &'static str) {
+    let mut p = Plot::new(id)
+        .height(height)
+        .show_axes([false, true])
+        .show_grid([false, true])
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
+        .show_background(false)
+        .include_y(0.0)
+        .include_x(-(monitor::HISTORY as f64 / 5.0))
+        .include_x(0.0)
+        .y_axis_min_width(40.0)
+        .label_formatter(move |h| {
+            let v = match h {
+                egui_plot::HoverPosition::NearDataPoint { position, .. } => position,
+                egui_plot::HoverPosition::Elsewhere { position } => position,
+            };
+            Some(format!("{:.0} s ago\n{}", -v.x, fmt_unit(v.y, unit)))
+        })
+        .y_axis_formatter(move |m, _| fmt_unit(m.value, unit));
+    if let Some(m) = ymax {
+        p = p.include_y(m);
+    }
+    p.show(ui, |pu| {
+        for (i, (q, c, scale)) in series.iter().enumerate() {
+            let n = q.len();
+            let pts: PlotPoints = q.iter().enumerate().map(|(j, v)| [j as f64 - n as f64 + 1.0, *v as f64 * scale]).collect();
+            pu.line(Line::new(format!("s{i}"), pts).color(*c).width(1.6).fill(0.0).fill_alpha(0.18));
+        }
+    });
+}
+
+fn fmt_unit(v: f64, unit: &str) -> String {
+    match unit {
+        "%" => format!("{v:.0}%"),
+        "B/s" => {
+            if v <= 0.0 {
+                "0".into()
+            } else {
+                format!("{}/s", size(v as u64))
+            }
+        }
+        "W" => format!("{v:.1} W"),
+        _ => format!("{v:.1}"),
+    }
+}
+
+/// Horizontal bar made of colored parts, each a share of `total`.
+fn stacked(ui: &mut Ui, parts: &[(u64, Color32)], total: u64, h: f32) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(40, 44, 56));
+    let mut x = rect.left();
+    for (b, c) in parts {
+        let pw = (*b as f32 / total.max(1) as f32 * w).min(rect.right() - x);
+        if pw > 0.0 {
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(pw, h)), CornerRadius::ZERO, *c);
+            x += pw;
+        }
+    }
+}
+
+fn meter(ui: &mut Ui, frac: f64, color: Color32, h: f32) {
+    stacked(ui, &[((frac.clamp(0.0, 1.0) * 10_000.0) as u64, color)], 10_000, h);
+}
+
+fn legend(ui: &mut Ui, items: &[(&str, u64, Color32)]) {
+    egui::Grid::new(ui.next_auto_id()).num_columns(2).spacing([18.0, 2.0]).show(ui, |ui| {
+        for (i, (n, b, c)) in items.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("■").color(*c));
+                ui.label(format!("{n} {}", gb(*b)));
+            });
+            if i % 2 == 1 {
+                ui.end_row();
+            }
+        }
+    });
+}
+
+fn sort_key_app(a: &App, s: Sort) -> f64 {
+    match s {
+        Sort::Name => 0.0,
+        Sort::Count => a.procs as f64,
+        Sort::Cpu => a.cpu as f64,
+        Sort::Mem => a.mem as f64,
+        Sort::Energy => a.energy as f64,
+        Sort::Read => a.read as f64,
+        Sort::Write => a.write as f64,
+        Sort::NetIn => a.net_in as f64,
+        Sort::NetOut => a.net_out as f64,
+    }
+}
+
+fn sort_key_proc(p: &Proc, s: Sort) -> f64 {
+    match s {
+        Sort::Name => 0.0,
+        Sort::Count => p.pid as f64,
+        Sort::Cpu => p.cpu as f64,
+        Sort::Mem => p.mem as f64,
+        Sort::Energy => p.energy as f64,
+        Sort::Read => p.read as f64,
+        Sort::Write => p.write as f64,
+        Sort::NetIn => p.net_in as f64,
+        Sort::NetOut => p.net_out as f64,
+    }
+}
+
+fn sorted_apps(apps: &[App], s: Sort, filter: &str) -> Vec<App> {
+    let f = filter.to_lowercase();
+    let mut v: Vec<App> = apps.iter().filter(|a| f.is_empty() || a.name.to_lowercase().contains(&f)).cloned().collect();
+    v.sort_by(|a, b| {
+        if s == Sort::Name {
+            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+        } else {
+            sort_key_app(b, s).total_cmp(&sort_key_app(a, s)).then_with(|| a.name.cmp(&b.name))
+        }
+    });
+    v
+}
+
+fn save_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<()> {
+    let (w, h) = (img.resolution()[0] as u32, img.resolution()[1] as u32);
+    let data = w * h * 4;
+    let mut b = Vec::with_capacity(54 + data as usize);
+    b.extend_from_slice(b"BM");
+    b.extend_from_slice(&(54u32 + data).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&54u32.to_le_bytes());
+    b.extend_from_slice(&40u32.to_le_bytes());
+    b.extend_from_slice(&(w as i32).to_le_bytes());
+    b.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&32u16.to_le_bytes());
+    for v in [0u32, data, 2835, 2835, 0, 0] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    for px in img.pixels() {
+        b.extend_from_slice(&[px.b(), px.g(), px.r(), 255]);
+    }
+    std::fs::write(path, b)
+}
+
+// ---------------------------------------------------------------- app
+
+impl eframe::App for Gui {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.paused && self.last.elapsed() >= Duration::from_millis(1000) {
+            self.mon.refresh();
+            self.last = Instant::now();
+        }
+        ctx.request_repaint_after(Duration::from_millis(1000));
+        // Test hook: DISKCLEAN_SHOT=file.bmp saves a screenshot after a few seconds and exits.
+        if let Some((path, start, asked)) = &mut self.shot {
+            let wait = std::env::var("DISKCLEAN_SHOT_WAIT").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+            if !*asked && start.elapsed() > Duration::from_secs(wait) {
+                *asked = true;
+                let path = path.clone();
+                let c = ctx.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                    let _ = save_bmp(&path, &img);
+                    c.send_viewport_cmd(egui::ViewportCommand::Close);
+                })));
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::left("nav")
+            .exact_size(200.0)
+            .resizable(false)
+            .frame(Frame::new().fill(Color32::from_rgb(22, 24, 31)).inner_margin(Margin::symmetric(12, 16)))
+            .show(ui, |ui| self.nav(ui));
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG).inner_margin(Margin::same(18)))
+            .show(ui, |ui| {
+                let slow_arc = Arc::clone(&self.mon.slow);
+                let slow = slow_arc.lock().unwrap();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.view {
+                    View::Overview => {}
+                    View::Apps => {}
+                    View::Processes => {}
+                    View::Power => {}
+                    View::Network => {}
+                    View::Docker => {}
+                    View::Disk => {}
+                });
+            });
+        self.modals(ui.ctx());
+    }
+}
+
+impl Gui {
+    fn set_view(&mut self, v: View) {
+        if v != self.view {
+            self.view = v;
+            self.sort = match v {
+                View::Network => Sort::NetIn,
+                View::Power => Sort::Energy,
+                _ => Sort::Cpu,
+            };
+        }
+        self.mon.wants.net.store(v == View::Network, Relaxed);
+        if v == View::Disk {
+            monitor::want_spots(&self.mon);
+        }
+    }
+
+    fn nav(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("diskclean").size(22.0).strong().color(ACCENT));
+        let s = &self.mon.snap;
+        ui.label(RichText::new(format!("{}\n{} cores · up {}", s.cpu_brand, s.cores.len(), dur(s.uptime))).size(12.0).color(MUTED));
+        ui.add_space(14.0);
+        for (v, icon, name) in VIEWS {
+            let sel = self.view == v;
+            let text = RichText::new(format!("{icon}   {name}")).size(15.0).color(if sel { Color32::WHITE } else { TEXT });
+            let b = egui::Button::new(text)
+                .fill(if sel { Color32::from_rgb(40, 70, 95) } else { Color32::TRANSPARENT })
+                .stroke(Stroke::NONE)
+                .min_size(Vec2::new(ui.available_width(), 34.0));
+            if ui.add(b).clicked() {
+                self.set_view(v);
+            }
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            let label = if self.paused { "▶  Resume" } else { "⏸  Pause updates" };
+            if ui.button(label).clicked() {
+                self.paused = !self.paused;
+            }
+            muted(ui, "Updates every second");
+        });
+    }
+
+    fn header(&mut self, ui: &mut Ui, title: &str, filter: bool) {
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new(title).strong());
+            if filter {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !self.filter.is_empty() && ui.button("✕").clicked() {
+                        self.filter.clear();
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter by name").desired_width(220.0));
+                });
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    // ------------------------------------------------------------ overview
+
+    // ------------------------------------------------------------ tables
+
+    fn sort_header(&mut self, ui: &mut Ui, label: &str, s: Sort) {
+        let active = self.sort == s;
+        let t = RichText::new(if active { format!("{label} ▼") } else { label.to_string() }).strong().color(if active { ACCENT } else { MUTED });
+        if ui.add(egui::Label::new(t).sense(egui::Sense::click())).clicked() {
+            self.sort = s;
+        }
+    }
+
+    // ------------------------------------------------------------ power
+
+    // ------------------------------------------------------------ network
+
+    // ------------------------------------------------------------ docker
+
+    // ------------------------------------------------------------ disk
+
+    // ------------------------------------------------------------ actions
+
+    fn start_job(&mut self, title: &str, args: &[&str]) {
+        let out = Arc::new(Mutex::new(String::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let (o, d) = (Arc::clone(&out), Arc::clone(&done));
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).chain(["--no-color".to_string()]).collect();
+        std::thread::spawn(move || {
+            let exe = std::env::current_exe().unwrap_or_else(|_| "diskclean".into());
+            let r = std::process::Command::new(exe).args(&args).stdin(std::process::Stdio::null()).output();
+            let text = match r {
+                Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+                Err(e) => format!("could not run: {e}"),
+            };
+            // Drop progress lines that use carriage returns.
+            *o.lock().unwrap() = text.split('\n').map(|l| l.rsplit('\r').next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+            d.store(true, Relaxed);
+        });
+        self.job = Some(Job { title: title.to_string(), out, done });
+    }
+
+    fn modals(&mut self, ctx: &egui::Context) {
+        if let Some((name, pids)) = self.confirm.clone() {
+            let r = egui::Modal::new(egui::Id::unique("diskclean-quit")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.heading(format!("Quit {name}?"));
+                ui.label(format!("Sends a normal quit signal to {} process(es). Unsaved work in that app may be lost.", pids.len()));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Quit it").color(Color32::WHITE)).fill(RED)).clicked() {
+                        let n = self.mon.terminate(&pids);
+                        self.confirm = None;
+                        self.job = Some(Job {
+                            title: "Quit".into(),
+                            out: Arc::new(Mutex::new(format!("Asked {n} of {} process(es) of {name} to quit.", pids.len()))),
+                            done: Arc::new(AtomicBool::new(true)),
+                        });
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm = None;
+                    }
+                });
+            });
+            if r.should_close() {
+                self.confirm = None;
+            }
+        }
+        if let Some((title, args, text)) = self.confirm_clean.clone() {
+            let r = egui::Modal::new(egui::Id::unique("diskclean-clean")).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading(&title);
+                ui.label(&text);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Clean").color(Color32::BLACK)).fill(ACCENT)).clicked() {
+                        self.confirm_clean = None;
+                        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+                        self.start_job(title.trim_end_matches('?'), &a);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_clean = None;
+                    }
+                });
+            });
+            if r.should_close() {
+                self.confirm_clean = None;
+            }
+        }
+        let mut close = false;
+        if let Some(job) = &self.job {
+            let done = job.done.load(Relaxed);
+            let text = job.out.lock().unwrap().clone();
+            egui::Window::new(&job.title)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(640.0)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    if !done {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Working…");
+                        });
+                    }
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
+                    });
+                    if done && ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            if !done {
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+        }
+        if close {
+            self.job = None;
+        }
+    }
+}
+
+fn battery_state(b: &monitor::Battery) -> (String, Color32) {
+    if b.charging {
+        (format!("charging +{:.0} W", b.watts.max(0.0)), GREEN)
+    } else if b.on_ac && b.watts < -0.5 {
+        (format!("plugged in, draining {:.0} W", -b.watts), RED)
+    } else if b.on_ac {
+        ("plugged in".into(), TEXT)
+    } else {
+        (format!("on battery, {:.1} W", -b.watts), YELLOW)
+    }
+}
