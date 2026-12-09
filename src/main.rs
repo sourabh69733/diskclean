@@ -1,5 +1,6 @@
 mod cli;
 mod fmt;
+mod scan;
 mod sys;
 
 use std::process::ExitCode;
