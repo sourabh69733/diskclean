@@ -2,7 +2,9 @@ mod clean;
 mod cli;
 mod docker;
 mod fmt;
+mod history;
 mod paths;
+mod report;
 mod scan;
 mod sys;
 
@@ -12,6 +14,19 @@ const HELP: &str = "\
 diskclean: see where your disk space goes, watch your system, clean safely.
 
 USAGE
+  diskclean [report]          Full report: disk, biggest folders, watched spots,
+                              growth since last run, Docker, stale work and
+                              what is safe to clean.
+      -n N                    folders to list (default 12)
+      --days N, --min SIZE    stale rules (default 14 days, 500M)
+      --no-save               do not record this run in the history
+  diskclean top [PATH]        Biggest items inside PATH (default: current folder).
+      -n N                    rows to show (default 20)
+      --depth D               also break down sub-folders (1-3, default 1)
+  diskclean stale [PATH...]   Folders untouched for a while (default: work folders).
+      --days N                untouched for N days (default 14)
+      --min SIZE              ignore smaller items (default 500M)
+      --delete                delete them (asks first; add --yes to skip asking)
   diskclean clean             List cleanable items and clean them (asks first).
       --dry-run               only show what would be cleaned
       --yes, -y               no questions: clean the safe items
@@ -19,6 +34,8 @@ USAGE
       --only ID,ID            limit to these items (ids are shown in the list)
       --age-hours N           temp folders untouched for N hours (default 24)
       --job-days N            batch jobs untouched for N days (default 7)
+  diskclean history           Free space over past runs and what grew.
+      -n N                    runs to show (default 20)
 
 OPTIONS
   --no-color                  plain output
@@ -45,10 +62,14 @@ fn main() -> ExitCode {
         Some((c, r)) if !c.starts_with('-') || c == "-h" || c == "--help" || c == "-V" || c == "--version" => {
             (c.as_str(), r)
         }
-        _ => ("help", &args[..]),
+        _ => ("report", &args[..]),
     };
     let result = match cmd {
+        "report" | "r" => report::run(rest),
+        "top" | "t" => report::top(rest),
+        "stale" | "s" => report::stale(rest),
         "clean" | "c" => clean::run(rest),
+        "history" | "h" => history::show(rest),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())
