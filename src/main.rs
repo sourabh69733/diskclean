@@ -1,3 +1,4 @@
+mod clean;
 mod cli;
 mod docker;
 mod fmt;
@@ -11,6 +12,13 @@ const HELP: &str = "\
 diskclean: see where your disk space goes, watch your system, clean safely.
 
 USAGE
+  diskclean clean             List cleanable items and clean them (asks first).
+      --dry-run               only show what would be cleaned
+      --yes, -y               no questions: clean the safe items
+      --review                with --yes, also clean the review items
+      --only ID,ID            limit to these items (ids are shown in the list)
+      --age-hours N           temp folders untouched for N hours (default 24)
+      --job-days N            batch jobs untouched for N days (default 7)
 
 OPTIONS
   --no-color                  plain output
@@ -40,6 +48,7 @@ fn main() -> ExitCode {
         _ => ("help", &args[..]),
     };
     let result = match cmd {
+        "clean" | "c" => clean::run(rest),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())
