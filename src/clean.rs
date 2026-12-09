@@ -21,7 +21,6 @@ pub const IDS: &[&str] = &[
     "uv-cache",
     "chrome-cache",
     "spotify-cache",
-    "batch-jobs",
     "trash",
 ];
 
@@ -41,8 +40,8 @@ pub enum Action {
 }
 
 pub struct Item {
-    pub id: &'static str,
-    pub what: &'static str,
+    pub id: String,
+    pub what: String,
     pub note: String,
     pub tier: Tier,
     pub bytes: Option<u64>,
@@ -50,8 +49,8 @@ pub struct Item {
 }
 
 struct Cand {
-    id: &'static str,
-    what: &'static str,
+    id: String,
+    what: String,
     tier: Tier,
     note: String,
     paths: Vec<PathBuf>,
@@ -61,7 +60,7 @@ struct Cand {
 }
 
 fn cand(id: &'static str, what: &'static str, tier: Tier, paths: Vec<PathBuf>, min_age: i64, note: &str) -> Cand {
-    Cand { id, what, tier, note: note.to_string(), paths, min_age, blocked: None }
+    Cand { id: id.into(), what: what.into(), tier, note: note.to_string(), paths, min_age, blocked: None }
 }
 
 fn cache(id: &'static str, what: &'static str, dir: PathBuf) -> Cand {
@@ -84,7 +83,8 @@ fn entries(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
 }
 
 /// Everything that can be cleaned now, with sizes.
-pub fn plan(age_hours: u64, job_days: u64, dk: Option<&[docker::Row]>) -> Vec<Item> {
+/// `days` overrides the age of every folder rule from clean.txt.
+pub fn plan(age_hours: u64, days: Option<u64>, dk: Option<&[docker::Row]>) -> Vec<Item> {
     let h = sys::home();
     let mut items = Vec::new();
 
@@ -92,8 +92,8 @@ pub fn plan(age_hours: u64, job_days: u64, dk: Option<&[docker::Row]>) -> Vec<It
         let row = |kind: &str| rows.iter().find(|r| r.kind == kind);
         if let Some(r) = row("Build Cache").filter(|r| r.reclaimable > 0) {
             items.push(Item {
-                id: "docker-cache",
-                what: "Docker build cache",
+                id: "docker-cache".into(),
+                what: "Docker build cache".into(),
                 note: "rebuilt on the next build".into(),
                 tier: Tier::Safe,
                 bytes: Some(r.reclaimable),
@@ -103,8 +103,8 @@ pub fn plan(age_hours: u64, job_days: u64, dk: Option<&[docker::Row]>) -> Vec<It
         let dangling = docker::dangling();
         if dangling > 0 {
             items.push(Item {
-                id: "docker-dangling",
-                what: "Untagged Docker images",
+                id: "docker-dangling".into(),
+                what: "Untagged Docker images".into(),
                 note: format!("{dangling} old <none> images"),
                 tier: Tier::Safe,
                 bytes: None,
@@ -113,8 +113,8 @@ pub fn plan(age_hours: u64, job_days: u64, dk: Option<&[docker::Row]>) -> Vec<It
         }
         if let Some(r) = row("Images").filter(|r| r.reclaimable > 0) {
             items.push(Item {
-                id: "docker-images",
-                what: "Docker images no container uses",
+                id: "docker-images".into(),
+                what: "Docker images no container uses".into(),
                 note: "task images get rebuilt, which takes time".into(),
                 tier: Tier::Review,
                 bytes: Some(r.reclaimable),
@@ -153,14 +153,6 @@ pub fn plan(age_hours: u64, job_days: u64, dk: Option<&[docker::Row]>) -> Vec<It
         app_cache("chrome-cache", "Chrome cache", h.join("Library/Caches/Google/Chrome"), "Google Chrome"),
         app_cache("spotify-cache", "Spotify cache", h.join("Library/Caches/com.spotify.client"), "Spotify"),
         cand(
-            "batch-jobs",
-            "Old batch jobs",
-            Tier::Review,
-            entries(&h.join(".batch/jobs"), |_| true),
-            job_days as i64 * 86_400,
-            "downloaded eval runs; can be downloaded again",
-        ),
-        cand(
             "trash",
             "Trash",
             Tier::Review,
@@ -169,6 +161,14 @@ pub fn plan(age_hours: u64, job_days: u64, dk: Option<&[docker::Row]>) -> Vec<It
             "permanently deletes what is in the Trash",
         ),
     ];
+    for r in crate::paths::folder_rules() {
+        let d = days.unwrap_or(r.days);
+        let note = match &r.note {
+            Some(n) => format!("untouched {d}+ days; {n}"),
+            None => format!("untouched {d}+ days; rule in clean.txt"),
+        };
+        cands.push(Cand { id: r.id, what: r.what, tier: Tier::Review, note, paths: entries(&r.dir, |_| true), min_age: d as i64 * 86_400, blocked: None });
+    }
     cands.retain(|c| !c.paths.is_empty());
 
     let all: Vec<PathBuf> = cands.iter().flat_map(|c| c.paths.iter().cloned()).collect();
@@ -219,7 +219,7 @@ fn print_plan(items: &[Item]) {
             (_, Tier::Review) => yellow(&pad("review", 8)),
         };
         let bytes = it.bytes.map_or("?".to_string(), size);
-        println!("  {tier}{}{}   {}  {}", pad(it.id, 17), rpad(&bytes, 9), it.what, dim(&format!("({})", it.note)));
+        println!("  {tier}{}{}   {}  {}", pad(&it.id, 17), rpad(&bytes, 9), it.what, dim(&format!("({})", it.note)));
     }
     let review: u64 = items
         .iter()
@@ -234,24 +234,28 @@ fn print_plan(items: &[Item]) {
 }
 
 pub fn run(raw: &[String]) -> Result<(), String> {
-    let a = Args::parse(raw, &["--only", "--age-hours", "--job-days"], &["--yes", "-y", "--dry-run", "--review"])?;
+    let a = Args::parse(raw, &["--only", "--age-hours", "--days", "--job-days"], &["--yes", "-y", "--dry-run", "--review"])?;
     let yes = a.has("--yes") || a.has("-y");
     let only: Vec<String> = a
         .get("--only")
         .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
         .unwrap_or_default();
-    if let Some(bad) = only.iter().find(|o| !IDS.contains(&o.as_str())) {
-        return Err(format!("unknown id '{bad}'. Known ids: {}", IDS.join(", ")));
+    let mut known: Vec<String> = IDS.iter().map(|s| s.to_string()).collect();
+    known.extend(crate::paths::folder_rules().into_iter().map(|r| r.id));
+    if let Some(bad) = only.iter().find(|o| !known.contains(o)) {
+        return Err(format!("unknown id '{bad}'. Known ids: {}", known.join(", ")));
     }
-    let (age_hours, job_days) = (a.num("--age-hours", 24)?, a.num("--job-days", 7)?);
+    let age_hours = a.num("--age-hours", 24)?;
+    // --job-days is the old name of --days.
+    let days = if a.get("--days").is_some() { Some(a.num("--days", 7)?) } else if a.get("--job-days").is_some() { Some(a.num("--job-days", 7)?) } else { None };
 
     sys::status("Checking Docker…");
     let dk = docker::usage();
     sys::status("Measuring what can be cleaned…");
-    let mut items = plan(age_hours, job_days, dk.as_deref());
+    let mut items = plan(age_hours, days, dk.as_deref());
     sys::clear_status();
     if !only.is_empty() {
-        items.retain(|i| only.iter().any(|o| o == i.id));
+        items.retain(|i| only.iter().any(|o| *o == i.id));
     }
     if items.is_empty() {
         println!("{}", green("Nothing to clean right now."));
@@ -267,7 +271,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
     let cleanable = |it: &Item| !matches!(it.action, Action::Blocked);
     if yes {
         for (i, it) in items.iter().enumerate() {
-            let named = only.iter().any(|o| o == it.id);
+            let named = only.iter().any(|o| *o == it.id);
             pick[i] = cleanable(it) && (it.tier == Tier::Safe || a.has("--review") || named);
         }
     } else if sys::interactive() {
@@ -331,8 +335,8 @@ fn execute(it: &Item) {
     };
     sys::clear_status();
     match result {
-        Ok(msg) => println!("  {} {}{}", green("✓"), pad(it.id, 17), dim(&msg)),
-        Err(msg) => println!("  {} {}{}", red("✗"), pad(it.id, 17), msg),
+        Ok(msg) => println!("  {} {}{}", green("✓"), pad(&it.id, 17), dim(&msg)),
+        Err(msg) => println!("  {} {}{}", red("✗"), pad(&it.id, 17), msg),
     }
 }
 

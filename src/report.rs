@@ -176,7 +176,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
     }
 
     sys::status("Measuring what can be cleaned…");
-    let items = clean::plan(24, 7, dk.as_deref());
+    let items = clean::plan(24, None, dk.as_deref());
     sys::clear_status();
     let safe = clean::safe_total(&items);
     heading("Safe to clean now", "");
@@ -184,7 +184,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         let ids: Vec<&str> = items
             .iter()
             .filter(|i| i.tier == clean::Tier::Safe && !matches!(i.action, clean::Action::Blocked))
-            .map(|i| i.id)
+            .map(|i| i.id.as_str())
             .collect();
         println!("  {} {}", bold(&size(safe)), dim(&format!("({})  run `diskclean clean`", ids.join(", "))));
         for i in items.iter().filter(|i| matches!(i.action, clean::Action::Blocked)) {
