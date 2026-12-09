@@ -335,8 +335,8 @@ fn draw(f: &mut Frame, ui: &mut Ui) {
         0 => overview(f, body, ui, &slow),
         1 => apps(f, body, ui),
         2 => procs(f, body, ui),
-        3 => {}
-        4 => {}
+        3 => power(f, body, ui, &slow),
+        4 => network(f, body, ui),
         5 => {}
         _ => {}
     }
@@ -691,4 +691,128 @@ fn table(f: &mut Frame, area: Rect, title: &str, header: &[&str], rows: Vec<Row>
         .row_highlight_style(Style::new().bg(Color::Rgb(40, 50, 70)).bold())
         .highlight_symbol("▶ ");
     f.render_stateful_widget(t, area, state);
+}
+
+fn power(f: &mut Frame, area: Rect, ui: &mut Ui, slow: &Slow) {
+    let [left, right] = Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(area);
+    let [bat_a, settings_a] = Layout::vertical([Constraint::Length(12), Constraint::Min(4)]).areas(left);
+
+    let mut l: Vec<Line> = Vec::new();
+    match &slow.battery {
+        Some(b) => {
+            let kv = |k: &str, v: String| Line::from(vec![dim(format!("{k:<16}")), Span::raw(v)]);
+            l.push(kv("Charge", format!("{}%", b.percent)));
+            l.push(kv(
+                "State",
+                if b.charging {
+                    "charging".into()
+                } else if b.full {
+                    "full".into()
+                } else if b.on_ac {
+                    "plugged in, not charging".into()
+                } else {
+                    "on battery".into()
+                },
+            ));
+            l.push(kv("Power flow", format!("{:+.1} W {}", b.watts, if b.watts < 0.0 { "(out of battery)" } else { "(into battery)" })));
+            if let Some(m) = b.to_empty {
+                l.push(kv("Time left", dur(m as u64 * 60)));
+            }
+            if let Some(m) = b.to_full {
+                l.push(kv("Full in", dur(m as u64 * 60)));
+            }
+            l.push(kv("Health", b.health.map(|h| format!("{h}% of new capacity")).unwrap_or("?".into())));
+            l.push(kv("Cycles", b.cycles.to_string()));
+            if b.on_ac {
+                l.push(kv("Charger", if b.adapter.is_empty() { b.adapter_w.map(|w| format!("{w} W")).unwrap_or_default() } else { b.adapter.clone() }));
+            }
+        }
+        None => l.push(Line::from(dim("No battery data."))),
+    }
+    let [txt, gr] = Layout::vertical([Constraint::Length(9), Constraint::Min(1)]).areas(panel("Battery").inner(bat_a));
+    f.render_widget(panel("Battery · power graph (W)"), bat_a);
+    f.render_widget(Paragraph::new(l), txt);
+    spark(f, gr, &ui.mon.hist.drain, None, Color::Yellow);
+
+    let mut l: Vec<Line> = Vec::new();
+    let p = &slow.power;
+    l.push(Line::from(vec![
+        dim("Low Power Mode on battery  "),
+        match p.low_power_battery {
+            Some(true) => Span::styled("on", Style::new().fg(Color::Green)),
+            Some(false) => Span::styled("off", Style::new().fg(Color::Yellow)),
+            None => dim("?"),
+        },
+    ]));
+    l.push(Line::from(vec![
+        dim("Screen off on battery after "),
+        match p.display_sleep_battery {
+            Some(0) => Span::styled("never", Style::new().fg(Color::Red)),
+            Some(m) => Span::styled(format!("{m} min"), Style::new().fg(if m > 15 { Color::Yellow } else { Color::Green })),
+            None => dim("?"),
+        },
+    ]));
+    l.push(Line::from(vec![
+        dim("Thermal warnings  "),
+        if p.thermal.is_empty() { Span::styled("none", Style::new().fg(Color::Green)) } else { Span::styled(p.thermal.join("; "), Style::new().fg(Color::Red)) },
+    ]));
+    l.push(Line::default());
+    l.push(Line::from(Span::styled("Keeping the Mac awake", Style::new().fg(ACCENT).bold())));
+    if slow.blockers.is_empty() {
+        l.push(Line::from(dim("nothing")));
+    }
+    for b in &slow.blockers {
+        l.push(Line::from(vec![Span::raw(format!("{} ", b.process)), dim(format!("{}: {}", b.kind, b.reason))]));
+    }
+    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: true }).block(panel("Power settings")), settings_a);
+
+    let mut list: Vec<App> = ui.mon.snap.apps.iter().filter(|a| a.energy > 0.0 && matches(&ui.filter, &a.name, "")).cloned().collect();
+    sort_apps(&mut list, Sort::Energy);
+    let total: f32 = list.iter().map(|a| a.energy).sum::<f32>().max(0.1);
+    let bw = 14;
+    let rows: Vec<Row> = list
+        .iter()
+        .map(|a| {
+            Row::new(vec![
+                Cell::from(a.name.clone()),
+                Cell::from(Line::from(format!("{:.1}", a.energy)).right_aligned()).style(Style::new().fg(heat(a.energy as f64))),
+                Cell::from(Span::styled(bar((a.energy / total) as f64, bw), Style::new().fg(Color::Yellow))),
+                Cell::from(Line::from(format!("{:.0}%", a.cpu)).right_aligned()),
+            ])
+        })
+        .collect();
+    ui.rows = list.iter().map(|a| (a.name.clone(), monitor::roots(&ui.mon.snap.procs, a))).collect();
+    table(f, right, "Battery use by app (energy impact, last 10 s)", &["App", "Energy", "Share", "CPU"], rows, &[Constraint::Min(20), Constraint::Length(7), Constraint::Length(bw as u16 + 1), Constraint::Length(6)], &mut ui.table);
+}
+
+fn network(f: &mut Frame, area: Rect, ui: &mut Ui) {
+    let [top, rest] = Layout::vertical([Constraint::Length(7), Constraint::Min(4)]).areas(area);
+    let [a, b] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(top);
+    let s = &ui.mon.snap;
+    for (area, title, q, v, c) in [(a, "Download", &ui.mon.hist.net_in, s.net_in, Color::Green), (b, "Upload", &ui.mon.hist.net_out, s.net_out, Color::Magenta)] {
+        let peak = q.iter().max().copied().unwrap_or(0);
+        let block = panel(title);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let [t, g] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+        f.render_widget(Line::from(vec![Span::styled(rate(v), Style::new().fg(c).bold()), dim(format!("   peak {}", rate(peak)))]), t);
+        spark(f, g, q, None, c);
+    }
+    let mut list: Vec<App> = s.apps.iter().filter(|a| matches(&ui.filter, &a.name, "")).cloned().collect();
+    sort_apps(&mut list, if ui.sort == Sort::Name { Sort::Name } else { Sort::Net });
+    let rows: Vec<Row> = list
+        .iter()
+        .filter(|a| a.net_in + a.net_out > 0 || ui.sort == Sort::Name)
+        .map(|a| {
+            Row::new(vec![
+                Cell::from(a.name.clone()),
+                Cell::from(Line::from(rate(a.net_in)).right_aligned()).style(Style::new().fg(Color::Green)),
+                Cell::from(Line::from(rate(a.net_out)).right_aligned()).style(Style::new().fg(Color::Magenta)),
+                Cell::from(Line::from(format!("{:.0}%", a.cpu)).right_aligned()),
+            ])
+        })
+        .collect();
+    let title = if rows.is_empty() { "Network by app (measuring, updates every 5 s)".to_string() } else { "Network by app (updates every 5 s)".to_string() };
+    ui.rows = list.iter().filter(|a| a.net_in + a.net_out > 0 || ui.sort == Sort::Name).map(|a| (a.name.clone(), monitor::roots(&s.procs, a))).collect();
+    table(f, rest, &title, &["App", "Download", "Upload", "CPU"], rows, &[Constraint::Min(20), Constraint::Length(12), Constraint::Length(12), Constraint::Length(6)], &mut ui.table);
 }
