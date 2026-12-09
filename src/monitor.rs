@@ -142,6 +142,9 @@ pub struct Slow {
     pub spots_at: Option<i64>,
     pub spots_scanning: bool,
     pub last_report: Option<i64>,
+    pub energy_at: Option<Instant>,
+    pub docker_info_at: Option<Instant>,
+    pub docker_df_at: Option<Instant>,
 }
 
 /// Rolling history for the graphs, newest last.
@@ -190,6 +193,10 @@ pub struct Wants {
     pub net: AtomicBool,
     pub rescan: AtomicBool,
     pub stop: AtomicBool,
+    /// Energy every 10 s instead of every 30 s (while the power view is open).
+    pub energy_fast: AtomicBool,
+    /// Window hidden or minimized: collect nothing.
+    pub idle: AtomicBool,
 }
 
 pub struct Monitor {
@@ -342,8 +349,8 @@ impl Monitor {
             s.power = power;
             s.disk = disk;
         }
-        let docker = docker_info(true);
-        self.slow.lock().unwrap().docker = docker;
+        let docker = docker_info(&DockerInfo::default(), true, true);
+        self.slow.lock().unwrap().docker = Some(docker);
         self.refresh();
     }
 }
@@ -408,7 +415,9 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
         std::thread::spawn(move || {
             while !wants.stop.load(Relaxed) {
                 let t = Instant::now();
-                f(&slow, &wants);
+                if !wants.idle.load(Relaxed) || wake {
+                    f(&slow, &wants);
+                }
                 let rest = period.saturating_sub(t.elapsed());
                 // Sleep in short steps so a rescan request or stop is noticed quickly.
                 let until = Instant::now() + rest;
@@ -438,10 +447,16 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
         s.power = p;
         s.disk = d;
     });
-    // `top -l 2` costs about 0.8 s of CPU, so keep it at one run per 10 s.
-    every(slow, wants, Duration::from_secs(10), false, |s, _| {
+    // `top -l 2` costs about 0.8 s of CPU: every 30 s, or 10 s while the power view is open.
+    every(slow, wants, Duration::from_secs(10), false, |s, w| {
+        let due = s.lock().unwrap().energy_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(29));
+        if !due && !w.energy_fast.load(Relaxed) {
+            return;
+        }
         let e = energy();
-        s.lock().unwrap().energy = e;
+        let mut s = s.lock().unwrap();
+        s.energy = e;
+        s.energy_at = Some(Instant::now());
     });
     // `nettop` is the costliest source: only run it while the network view is open.
     every(slow, wants, Duration::from_secs(4), false, |s, w| {
@@ -452,18 +467,25 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
             s.lock().unwrap().net.clear();
         }
     });
+    // Containers every 10 s; `docker info` (0.7 s of CPU) every 5 min and
+    // `docker system df` every 2 min, since those change slowly.
     every(slow, wants, Duration::from_secs(10), false, |s, _| {
-        let full = s.lock().unwrap().docker.as_ref().is_none_or(|d| d.df.is_empty());
-        let d = docker_info(full || sys::now() % 60 < 10);
+        let (prev, info_due, df_due) = {
+            let s = s.lock().unwrap();
+            let due = |t: Option<Instant>, secs| t.is_none_or(|t| t.elapsed() >= Duration::from_secs(secs));
+            (s.docker.clone().unwrap_or_default(), due(s.docker_info_at, 300) || s.docker.as_ref().is_none_or(|d| !d.running), due(s.docker_df_at, 120))
+        };
+        let d = docker_info(&prev, info_due, df_due);
         let mut s = s.lock().unwrap();
-        // Keep the slow `docker system df` rows between full runs.
-        let keep = s.docker.as_ref().map(|d| d.df.clone()).unwrap_or_default();
-        s.docker = d.map(|mut d| {
-            if d.df.is_empty() {
-                d.df = keep;
+        if d.running {
+            if info_due {
+                s.docker_info_at = Some(Instant::now());
             }
-            d
-        });
+            if df_due {
+                s.docker_df_at = Some(Instant::now());
+            }
+        }
+        s.docker = Some(d);
     });
     // Watched folder sizes are costly to measure: only when the Disk view asks.
     every(slow, wants, Duration::from_secs(3600), true, |s, w| {
@@ -484,7 +506,7 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
 
 // ---------------------------------------------------------------- sources
 
-fn vm_stat() -> Option<VmMem> {
+pub fn vm_stat() -> Option<VmMem> {
     let out = sys::run("vm_stat", &[], Duration::from_secs(5))?;
     let page: u64 = out
         .lines()
@@ -513,7 +535,7 @@ fn vm_stat() -> Option<VmMem> {
     })
 }
 
-fn pressure() -> i32 {
+pub fn pressure() -> i32 {
     sys::run("sysctl", &["-n", "kern.memorystatus_vm_pressure_level"], Duration::from_secs(3))
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
@@ -681,19 +703,19 @@ fn json_field(line: &str, key: &str) -> String {
         .unwrap_or_default()
 }
 
-fn docker_info(with_df: bool) -> Option<DockerInfo> {
+fn docker_info(prev: &DockerInfo, info_due: bool, df_due: bool) -> DockerInfo {
     if !sys::running("com.docker.backend") && !sys::running("Docker") {
-        return Some(DockerInfo::default());
+        return DockerInfo::default();
     }
-    let info = sys::run("docker", &["info", "--format", "{{.NCPU}} {{.MemTotal}}"], Duration::from_secs(10));
-    let Some(info) = info else { return Some(DockerInfo::default()) };
-    let mut f = info.split_whitespace();
-    let mut d = DockerInfo {
-        running: true,
-        vm_cpus: f.next().and_then(|v| v.parse().ok()),
-        vm_mem: f.next().and_then(|v| v.parse().ok()),
-        ..DockerInfo::default()
-    };
+    let mut d = DockerInfo { running: true, vm_cpus: prev.vm_cpus, vm_mem: prev.vm_mem, df: prev.df.clone(), ..DockerInfo::default() };
+    if info_due {
+        let Some(info) = sys::run("docker", &["info", "--format", "{{.NCPU}} {{.MemTotal}}"], Duration::from_secs(10)) else {
+            return DockerInfo::default();
+        };
+        let mut f = info.split_whitespace();
+        d.vm_cpus = f.next().and_then(|v| v.parse().ok());
+        d.vm_mem = f.next().and_then(|v| v.parse().ok());
+    }
     if let Some(out) = sys::run("docker", &["stats", "--no-stream", "--format", "{{json .}}"], Duration::from_secs(15)) {
         d.containers = out
             .lines()
@@ -709,10 +731,12 @@ fn docker_info(with_df: bool) -> Option<DockerInfo> {
             .collect();
         d.containers.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
     }
-    if with_df {
-        d.df = crate::docker::usage().unwrap_or_default();
+    if df_due {
+        if let Some(df) = crate::docker::usage() {
+            d.df = df;
+        }
     }
-    Some(d)
+    d
 }
 
 fn spot_sizes() -> Vec<SpotSize> {

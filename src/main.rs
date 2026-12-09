@@ -48,6 +48,7 @@ USAGE
   diskclean sys               One plain-text snapshot of the same, with top apps.
       -n N                    apps per section (default 5)
 
+
 OPTIONS
   --no-color                  plain output
 
@@ -56,6 +57,8 @@ FILES
   ~/.config/diskclean/stale.txt   extra folders for `stale`, one per line
   ~/.local/share/diskclean/history.tsv   sizes from past runs
   ~/.local/share/diskclean/spots.tsv     last watched-folder sizes (live/app)
+  ~/.local/share/diskclean/samples.tsv   one line a minute from `record` (2 weeks)
+  ~/.local/share/diskclean/alerts.tsv    alerts sent
 ";
 
 fn main() -> ExitCode {

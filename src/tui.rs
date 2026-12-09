@@ -159,7 +159,10 @@ fn key(ui: &mut Ui, code: KeyCode, mods: KeyModifiers) -> bool {
             ui.typing = true;
             ui.filter.clear();
         }
-        KeyCode::Char(' ') | KeyCode::Char('p') => ui.paused = !ui.paused,
+        KeyCode::Char(' ') | KeyCode::Char('p') => {
+            ui.paused = !ui.paused;
+            ui.mon.wants.idle.store(ui.paused, Relaxed);
+        }
         KeyCode::Char('r') if ui.tab == 6 => {
             ui.mon.wants.rescan.store(true, Relaxed);
             ui.msg = Some(("Measuring watched folders again…".into(), Instant::now()));
@@ -193,6 +196,7 @@ fn set_tab(ui: &mut Ui, t: usize) {
         }
     }
     ui.mon.wants.net.store(t == 4, Relaxed);
+    ui.mon.wants.energy_fast.store(t == 3, Relaxed);
     if t == 6 {
         monitor::want_spots(&ui.mon);
     }
@@ -782,7 +786,7 @@ fn power(f: &mut Frame, area: Rect, ui: &mut Ui, slow: &Slow) {
         })
         .collect();
     ui.rows = list.iter().map(|a| (a.name.clone(), monitor::roots(&ui.mon.snap.procs, a))).collect();
-    table(f, right, "Battery use by app (energy impact, last 10 s)", &["App", "Energy", "Share", "CPU"], rows, &[Constraint::Min(20), Constraint::Length(7), Constraint::Length(bw as u16 + 1), Constraint::Length(6)], &mut ui.table);
+    table(f, right, "Battery use by app (energy impact, updates every 10 s)", &["App", "Energy", "Share", "CPU"], rows, &[Constraint::Min(20), Constraint::Length(7), Constraint::Length(bw as u16 + 1), Constraint::Length(6)], &mut ui.table);
 }
 
 fn network(f: &mut Frame, area: Rect, ui: &mut Ui) {
