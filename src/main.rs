@@ -5,6 +5,7 @@ mod fmt;
 mod gui;
 mod history;
 mod monitor;
+mod past;
 mod paths;
 mod record;
 mod report;
@@ -51,6 +52,9 @@ USAGE
 
   diskclean record --install  Record one sample a minute in the background (launchd)
                               and send alerts. --uninstall stops it, --status shows it.
+  diskclean past              What happened: CPU, memory, battery, disk, network and
+                              which apps used the most, from the recorded samples.
+      --hours N, --days N     time range (default 24 hours)
   diskclean alerts [on|off|test]   List recent alerts, or turn them on/off.
 
 OPTIONS
@@ -92,6 +96,7 @@ fn main() -> ExitCode {
         "app" | "a" => gui::run(rest),
         "sys" => sysreport::run(rest),
         "record" => record::run(rest),
+        "past" | "p" => past::run(rest),
         "alerts" => record::alerts(rest),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
