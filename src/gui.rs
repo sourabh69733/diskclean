@@ -409,8 +409,8 @@ impl eframe::App for Gui {
                     View::Overview => self.overview(ui, &slow),
                     View::Apps => self.apps(ui),
                     View::Processes => self.procs(ui),
-                    View::Power => {}
-                    View::Network => {}
+                    View::Power => self.power(ui, &slow),
+                    View::Network => self.network(ui),
                     View::Docker => {}
                     View::Disk => {}
                 });
@@ -792,7 +792,162 @@ impl Gui {
 
     // ------------------------------------------------------------ power
 
+    fn power(&mut self, ui: &mut Ui, slow: &Slow) {
+        self.header(ui, "Power and battery", false);
+        let hist = &self.mon.hist;
+        let apps = sorted_apps(&self.mon.snap.apps, Sort::Energy, "");
+        ui.columns(2, |c| {
+            card(&mut c[0], "BATTERY", |ui| match &slow.battery {
+                Some(b) => {
+                    let col = if b.percent < 20 { RED } else if b.percent < 40 { YELLOW } else { GREEN };
+                    big(ui, format!("{}%", b.percent), col);
+                    meter(ui, b.percent as f64 / 100.0, col, 10.0);
+                    ui.add_space(6.0);
+                    egui::Grid::new("bat").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                        let (t, c) = battery_state(b);
+                        let row = |ui: &mut Ui, k: &str, v: RichText| {
+                            muted(ui, k);
+                            ui.label(v);
+                            ui.end_row();
+                        };
+                        row(ui, "State", RichText::new(t).color(c));
+                        row(ui, "Power flow", RichText::new(format!("{:+.1} W {}", b.watts, if b.watts < 0.0 { "out of battery" } else { "into battery" })));
+                        if let Some(m) = b.to_empty {
+                            row(ui, "Time left", RichText::new(dur(m as u64 * 60)));
+                        }
+                        if let Some(m) = b.to_full {
+                            row(ui, "Full in", RichText::new(dur(m as u64 * 60)));
+                        }
+                        let hc = match b.health {
+                            Some(h) if h < 80 => RED,
+                            Some(h) if h < 85 => YELLOW,
+                            _ => GREEN,
+                        };
+                        row(ui, "Health", RichText::new(b.health.map_or("?".into(), |h| format!("{h}% of new capacity"))).color(hc));
+                        row(ui, "Cycles", RichText::new(b.cycles.to_string()));
+                        if b.on_ac {
+                            row(ui, "Charger", RichText::new(if b.adapter.is_empty() { b.adapter_w.map_or(String::new(), |w| format!("{w} W")) } else { b.adapter.clone() }));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    muted(ui, "Battery power in or out (W)");
+                    graph(ui, "drain2", &[(&hist.drain, YELLOW, 0.1)], 110.0, None, "W");
+                }
+                None => muted(ui, "No battery data yet"),
+            });
+            c[0].add_space(10.0);
+            card(&mut c[0], "SETTINGS AND SLEEP", |ui| {
+                let p = &slow.power;
+                egui::Grid::new("pw").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                    muted(ui, "Low Power Mode on battery");
+                    match p.low_power_battery {
+                        Some(true) => ui.label(RichText::new("on").color(GREEN)),
+                        Some(false) => ui.label(RichText::new("off").color(YELLOW)),
+                        None => ui.label("?"),
+                    };
+                    ui.end_row();
+                    muted(ui, "Screen off on battery after");
+                    match p.display_sleep_battery {
+                        Some(0) => ui.label(RichText::new("never").color(RED)),
+                        Some(m) => ui.label(RichText::new(format!("{m} min")).color(if m > 15 { YELLOW } else { GREEN })),
+                        None => ui.label("?"),
+                    };
+                    ui.end_row();
+                    muted(ui, "Thermal warnings");
+                    if p.thermal.is_empty() {
+                        ui.label(RichText::new("none").color(GREEN));
+                    } else {
+                        ui.label(RichText::new(p.thermal.join("; ")).color(RED));
+                    }
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Keeping the Mac awake").strong());
+                if slow.blockers.is_empty() {
+                    muted(ui, "nothing");
+                }
+                for b in &slow.blockers {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(&b.process);
+                        muted(ui, format!("{}: {}", b.kind, b.reason));
+                    });
+                }
+            });
+            card(&mut c[1], "BATTERY USE BY APP (energy impact, last 10 s)", |ui| {
+                let list: Vec<&App> = apps.iter().filter(|a| a.energy > 0.0).take(25).collect();
+                let total: f32 = list.iter().map(|a| a.energy).sum::<f32>().max(0.1);
+                if list.is_empty() {
+                    muted(ui, "Measuring…");
+                }
+                for a in list {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(&a.name).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{:.1}", a.energy)).strong().color(heat(a.energy as f64)));
+                            muted(ui, format!("{:.0}% of total", a.energy / total * 100.0));
+                        });
+                    });
+                    meter(ui, (a.energy / total) as f64, YELLOW, 4.0);
+                }
+            });
+        });
+    }
+
     // ------------------------------------------------------------ network
+
+    fn network(&mut self, ui: &mut Ui) {
+        self.header(ui, "Network", true);
+        let s = &self.mon.snap;
+        let hist = &self.mon.hist;
+        card(ui, "", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("↓ {}", rate(s.net_in))).size(24.0).strong().color(GREEN));
+                ui.add_space(20.0);
+                ui.label(RichText::new(format!("↑ {}", rate(s.net_out))).size(24.0).strong().color(PURPLE));
+                ui.add_space(20.0);
+                muted(ui, format!("peak ↓ {}  ↑ {}", rate(hist.net_in.iter().max().copied().unwrap_or(0)), rate(hist.net_out.iter().max().copied().unwrap_or(0))));
+            });
+            graph(ui, "net2", &[(&hist.net_in, GREEN, 1.0), (&hist.net_out, PURPLE, 1.0)], 180.0, None, "B/s");
+        });
+        ui.add_space(10.0);
+        let mut list = sorted_apps(&s.apps, self.sort, &self.filter);
+        list.retain(|a| a.net_in + a.net_out > 0);
+        card(ui, "NETWORK BY APP (updates every 5 s)", |ui| {
+            if list.is_empty() {
+                muted(ui, "Measuring…");
+                return;
+            }
+            TableBuilder::new(ui)
+                .id_salt("nettab")
+                .striped(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::remainder().at_least(220.0).clip(true))
+                .columns(Column::exact(110.0), 3)
+                .header(24.0, |mut h| {
+                    h.col(|ui| self.sort_header(ui, "App", Sort::Name));
+                    h.col(|ui| self.sort_header(ui, "Download", Sort::NetIn));
+                    h.col(|ui| self.sort_header(ui, "Upload", Sort::NetOut));
+                    h.col(|ui| self.sort_header(ui, "CPU %", Sort::Cpu));
+                })
+                .body(|body| {
+                    body.rows(24.0, list.len(), |mut r| {
+                        let a = &list[r.index()];
+                        r.col(|ui| {
+                            ui.add(egui::Label::new(&a.name).truncate());
+                        });
+                        r.col(|ui| {
+                            ui.label(RichText::new(rate(a.net_in)).color(GREEN));
+                        });
+                        r.col(|ui| {
+                            ui.label(RichText::new(rate(a.net_out)).color(PURPLE));
+                        });
+                        r.col(|ui| {
+                            ui.label(format!("{:.0}", a.cpu));
+                        });
+                    });
+                });
+        });
+    }
 
     // ------------------------------------------------------------ docker
 
