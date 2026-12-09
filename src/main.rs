@@ -1,3 +1,4 @@
+mod bar;
 mod clean;
 mod cli;
 mod docker;
@@ -55,6 +56,9 @@ USAGE
   diskclean past              What happened: CPU, memory, battery, disk, network and
                               which apps used the most, from the recorded samples.
       --hours N, --days N     time range (default 24 hours)
+  diskclean bar               Menu bar item: CPU and free disk, with live stats and the
+                              busiest apps in its menu. --install also starts it at login,
+                              --uninstall removes it.
   diskclean alerts [on|off|test]   List recent alerts, or turn them on/off.
 
 OPTIONS
@@ -98,6 +102,7 @@ fn main() -> ExitCode {
         "record" => record::run(rest),
         "past" | "p" => past::run(rest),
         "alerts" => record::alerts(rest),
+        "bar" => bar::run(rest),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())

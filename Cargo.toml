@@ -10,6 +10,8 @@ egui_extras = "0.38"
 egui_plot = "0.39"
 ratatui = "0.30"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
+tray-icon = "0.28"
+winit = "0.30"
 sysinfo = { version = "0.40", default-features = false, features = ["system", "network"] }
 
 [profile.release]

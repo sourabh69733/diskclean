@@ -1,0 +1,366 @@
+//! `diskclean bar`: a menu bar item with CPU and free disk, and a menu with live stats.
+//! No window and no Dock icon. Collects every 5 s on a low-cost schedule.
+
+use crate::{monitor, record, sys};
+use std::collections::HashMap;
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{TrayIcon, TrayIconBuilder};
+use winit::application::ApplicationHandler;
+use winit::event::{StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+use winit::window::WindowId;
+
+const LABEL: &str = "local.diskclean.bar";
+const TOP: usize = 5;
+
+#[derive(Clone, Debug, Default)]
+struct Stats {
+    cpu: f32,
+    cores: usize,
+    mem_used: u64,
+    mem_total: u64,
+    pressure: i32,
+    battery: Option<monitor::Battery>,
+    disk_free: u64,
+    top: Vec<(String, f32)>,
+}
+
+enum Ev {
+    Stats(Box<Stats>),
+    Menu(MenuEvent),
+}
+
+fn plist_file() -> PathBuf {
+    sys::home().join(format!("Library/LaunchAgents/{LABEL}.plist"))
+}
+
+fn gb(b: u64) -> String {
+    format!("{:.1} GB", b as f64 / (1u64 << 30) as f64)
+}
+
+/// Collects forever, sending a fresh `Stats` every 5 s.
+fn collect(proxy: EventLoopProxy<Ev>) {
+    let Ok(mut sys) = System::new() else { return };
+    let mut st = Stats { cores: std::thread::available_parallelism().map_or(8, |n| n.get()), ..Stats::default() };
+    sys.refresh_memory();
+    st.mem_total = sys.total_memory();
+    let mut ticks = record::cpu_ticks();
+    let kind = ProcessRefreshKind::nothing().with_cpu().with_exe(UpdateKind::OnlyIfNotSet);
+    let mut n: u64 = 0;
+    loop {
+        // CPU from kernel ticks: nearly free.
+        let now = record::cpu_ticks();
+        if let (Some((b0, a0)), Some((b1, a1))) = (ticks, now) {
+            if a1 > a0 {
+                st.cpu = (b1 - b0) as f32 * 100.0 / (a1 - a0) as f32;
+            }
+        }
+        ticks = now;
+        if n % 2 == 0 {
+            if let Some(v) = monitor::vm_stat() {
+                st.mem_used = v.app + v.wired + v.compressed;
+            }
+            st.pressure = monitor::pressure();
+            // Busiest apps over the last 10 s.
+            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+            let mut by: HashMap<String, f32> = HashMap::new();
+            for p in sys.processes().values() {
+                if p.thread_kind().is_some() {
+                    continue;
+                }
+                *by.entry(monitor::app_name(&p.name().to_string_lossy(), p.exe())).or_default() += p.cpu_usage() / 100.0;
+            }
+            let mut v: Vec<(String, f32)> = by.into_iter().filter(|x| x.1 >= 0.05).collect();
+            v.sort_by(|a, b| b.1.total_cmp(&a.1));
+            v.truncate(TOP);
+            st.top = v;
+        }
+        if n % 3 == 0 {
+            st.battery = monitor::battery();
+        }
+        if n % 12 == 0 {
+            st.disk_free = sys::disk().map_or(0, |d| d.avail);
+        }
+        if proxy.send_event(Ev::Stats(Box::new(st.clone()))).is_err() {
+            return;
+        }
+        n += 1;
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+struct Bar {
+    proxy: EventLoopProxy<Ev>,
+    tray: Option<TrayIcon>,
+    cpu: MenuItem,
+    mem: MenuItem,
+    bat: MenuItem,
+    disk: MenuItem,
+    top: Vec<MenuItem>,
+    open: MenuItem,
+    history: MenuItem,
+    record: CheckMenuItem,
+    alerts: CheckMenuItem,
+    login: CheckMenuItem,
+    quit: MenuItem,
+    started: Instant,
+}
+
+impl Bar {
+    fn new(proxy: EventLoopProxy<Ev>) -> Bar {
+        let info = |t: &str| MenuItem::new(t, false, None);
+        Bar {
+            proxy,
+            tray: None,
+            cpu: info("CPU …"),
+            mem: info("Memory …"),
+            bat: info("Battery …"),
+            disk: info("Disk …"),
+            top: (0..TOP).map(|_| info(" ")).collect(),
+            open: MenuItem::new("Open diskclean", true, None),
+            history: MenuItem::new("What happened today…", true, None),
+            record: CheckMenuItem::new("Record history every minute", true, record::installed(), None),
+            alerts: CheckMenuItem::new("Alerts", true, !record::alerts_off_file().exists(), None),
+            login: CheckMenuItem::new("Show this at login", true, plist_file().exists(), None),
+            quit: MenuItem::new("Quit menu bar item", true, None),
+            started: Instant::now(),
+        }
+    }
+
+    fn build(&mut self) {
+        let menu = Menu::new();
+        let sep = PredefinedMenuItem::separator;
+        let busiest = MenuItem::new("Busiest apps now", false, None);
+        let _ = menu.append(&self.cpu);
+        let _ = menu.append(&self.mem);
+        let _ = menu.append(&self.bat);
+        let _ = menu.append(&self.disk);
+        let _ = menu.append(&sep());
+        let _ = menu.append(&busiest);
+        for t in &self.top {
+            let _ = menu.append(t);
+        }
+        let _ = menu.append(&sep());
+        let _ = menu.append(&self.open);
+        let _ = menu.append(&self.history);
+        let _ = menu.append(&sep());
+        let _ = menu.append(&self.record);
+        let _ = menu.append(&self.alerts);
+        let _ = menu.append(&self.login);
+        let _ = menu.append(&sep());
+        let _ = menu.append(&self.quit);
+        self.tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_title("diskclean")
+            .with_tooltip("diskclean")
+            .build()
+            .map_err(|e| eprintln!("diskclean bar: {e}"))
+            .ok();
+    }
+
+    fn show(&self, s: &Stats) {
+        let pressure = match s.pressure {
+            4 => "critical",
+            2 => "high",
+            _ => "normal",
+        };
+        let mem_pct = if s.mem_total > 0 { s.mem_used as f64 * 100.0 / s.mem_total as f64 } else { 0.0 };
+        self.cpu.set_text(format!("CPU {:.0}%  ({:.1} of {} cores busy)", s.cpu, s.cpu / 100.0 * s.cores as f32, s.cores));
+        self.mem.set_text(format!("Memory {mem_pct:.0}% used  ·  pressure {pressure}"));
+        self.bat.set_text(match &s.battery {
+            Some(b) if b.on_ac => format!("Battery {}%  ·  plugged in  ·  {:+.1} W", b.percent, b.watts),
+            Some(b) => format!(
+                "Battery {}%  ·  {:.1} W drain{}",
+                b.percent,
+                -b.watts,
+                b.to_empty.map(|m| format!("  ·  {}h {:02}m left", m / 60, m % 60)).unwrap_or_default()
+            ),
+            None => "Battery: not found".to_string(),
+        });
+        if s.disk_free > 0 {
+            self.disk.set_text(format!("Disk {} free", gb(s.disk_free)));
+        }
+        for (i, item) in self.top.iter().enumerate() {
+            item.set_text(match s.top.get(i) {
+                Some((a, c)) => format!("    {a}  ·  {c:.1} cores"),
+                None if i == 0 && self.started.elapsed() > Duration::from_secs(12) => "    nothing busy".to_string(),
+                None => " ".to_string(),
+            });
+        }
+        let warn = s.pressure >= 4 || (s.disk_free > 0 && s.disk_free < 30 << 30) || s.battery.as_ref().is_some_and(|b| b.on_ac && b.watts < -1.0);
+        let free = if s.disk_free > 0 { format!(" · {:.0}G", s.disk_free as f64 / (1u64 << 30) as f64) } else { String::new() };
+        let title = format!("{}{:.0}%{free}", if warn { "⚠ " } else { "" }, s.cpu);
+        if let Some(t) = &self.tray {
+            t.set_title(Some(&title));
+        }
+        // Debug hook: print what the menu shows.
+        if std::env::var_os("DISKCLEAN_BAR_LOG").is_some() {
+            println!("[{title}]");
+            for i in [&self.cpu, &self.mem, &self.bat, &self.disk].into_iter().chain(&self.top) {
+                println!("  {}", i.text());
+            }
+        }
+    }
+
+    /// Opens diskclean.app (or focuses it when already open), else runs `diskclean app`.
+    fn open_app(view: Option<&str>) {
+        let bundle = sys::home().join("Applications/diskclean.app");
+        let mut c = if bundle.exists() {
+            let mut c = std::process::Command::new("open");
+            if let Some(v) = view {
+                c.args(["--env", &format!("DISKCLEAN_VIEW={v}")]);
+            }
+            c.arg(bundle);
+            c
+        } else {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| "diskclean".into()));
+            c.arg("app");
+            if let Some(v) = view {
+                c.env("DISKCLEAN_VIEW", v);
+            }
+            c
+        };
+        let _ = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn();
+    }
+
+    fn click(&mut self, el: &ActiveEventLoop, e: MenuEvent) {
+        let quiet = |args: &[&str]| {
+            let exe = std::env::current_exe().unwrap_or_else(|_| "diskclean".into());
+            let _ = std::process::Command::new(exe).args(args).stdout(std::process::Stdio::null()).status();
+        };
+        if e.id == *self.quit.id() {
+            el.exit();
+        } else if e.id == *self.open.id() {
+            Bar::open_app(None);
+        } else if e.id == *self.history.id() {
+            Bar::open_app(Some("2"));
+        } else if e.id == *self.record.id() {
+            quiet(&["record", if record::installed() { "--uninstall" } else { "--install" }]);
+            self.record.set_checked(record::installed());
+        } else if e.id == *self.alerts.id() {
+            let on = record::alerts_off_file().exists();
+            quiet(&["alerts", if on { "on" } else { "off" }]);
+            self.alerts.set_checked(!record::alerts_off_file().exists());
+        } else if e.id == *self.login.id() {
+            // Writing the plist is enough: launchd loads it at the next login.
+            // Not unloading here, since that would also stop this copy.
+            let _ = if plist_file().exists() { fs::remove_file(plist_file()).map_err(|e| e.to_string()) } else { write_plist() };
+            self.login.set_checked(plist_file().exists());
+        }
+    }
+}
+
+impl ApplicationHandler<Ev> for Bar {
+    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
+        if cause == StartCause::Init && self.tray.is_none() {
+            self.build();
+            let p = self.proxy.clone();
+            std::thread::spawn(move || {
+                set_background();
+                collect(p)
+            });
+        }
+    }
+
+    fn resumed(&mut self, _el: &ActiveEventLoop) {}
+
+    fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, _e: WindowEvent) {}
+
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: Ev) {
+        match ev {
+            Ev::Stats(s) => self.show(&s),
+            Ev::Menu(e) => self.click(el, e),
+        }
+    }
+}
+
+/// Low CPU and I/O priority for the collector thread.
+fn set_background() {
+    extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    // PRIO_DARWIN_THREAD, current thread, PRIO_DARWIN_BG
+    unsafe {
+        setpriority(3, 0, 0x1000);
+    }
+}
+
+/// Holds an exclusive lock so only one menu bar item runs.
+fn single_instance() -> Option<fs::File> {
+    extern "C" {
+        fn flock(fd: i32, op: i32) -> i32;
+    }
+    let _ = fs::create_dir_all(record::data_dir());
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(record::data_dir().join("bar.lock")).ok()?;
+    // LOCK_EX | LOCK_NB
+    (unsafe { flock(f.as_raw_fd(), 2 | 4) } == 0).then_some(f)
+}
+
+fn write_plist() -> Result<(), String> {
+    let bin = sys::home().join(".local/bin/diskclean");
+    let exe = if bin.exists() { bin } else { std::env::current_exe().map_err(|e| e.to_string())? };
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key><array><string>{}</string><string>bar</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+"#,
+        exe.display()
+    );
+    let path = plist_file();
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    fs::write(&path, plist).map_err(|e| e.to_string())
+}
+
+pub fn run(raw: &[String]) -> Result<(), String> {
+    let domain = format!("gui/{}", sys::uid());
+    match raw.first().map(String::as_str) {
+        Some("--install") => {
+            write_plist()?;
+            let _ = sys::run("launchctl", &["bootout", &format!("{domain}/{LABEL}")], Duration::from_secs(10));
+            sys::run("launchctl", &["bootstrap", &domain, &plist_file().display().to_string()], Duration::from_secs(10))
+                .ok_or("launchctl could not load the menu bar item")?;
+            println!("Menu bar item is on, and starts at login. Turn it off with `diskclean bar --uninstall`.");
+            return Ok(());
+        }
+        Some("--uninstall") => {
+            let _ = fs::remove_file(plist_file());
+            let _ = sys::run("launchctl", &["bootout", &format!("{domain}/{LABEL}")], Duration::from_secs(10));
+            println!("Menu bar item is off and will not start at login.");
+            return Ok(());
+        }
+        Some(x) => return Err(format!("unknown option for bar: {x} (use --install or --uninstall)")),
+        None => {}
+    }
+    let Some(_lock) = single_instance() else {
+        println!("The diskclean menu bar item is already running.");
+        return Ok(());
+    };
+    crate::gui::extend_path();
+    let mut b = EventLoop::<Ev>::with_user_event();
+    b.with_activation_policy(ActivationPolicy::Accessory);
+    let el = b.build().map_err(|e| e.to_string())?;
+    let proxy = el.create_proxy();
+    let p = proxy.clone();
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e| {
+        let _ = p.send_event(Ev::Menu(e));
+    })));
+    let mut app = Bar::new(proxy);
+    el.run_app(&mut app).map_err(|e| e.to_string())
+}

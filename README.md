@@ -26,6 +26,7 @@ This builds the command into `~/.local/bin/diskclean` and the desktop app into
 | `diskclean app` | Desktop window (same as opening diskclean.app) |
 | `diskclean record --install` | Record one sample a minute in the background and send alerts |
 | `diskclean past --hours 24` | What happened: CPU, memory, battery, disk and which apps used the most |
+| `diskclean bar --install` | Menu bar item (CPU and free disk), started now and at every login |
 | `diskclean alerts` | Recent alerts; `alerts off`, `alerts on`, `alerts test` |
 | `diskclean live` | Live dashboard: CPU, memory, battery, energy per app, network, Docker, disk |
 | `diskclean sys` | One plain-text snapshot of the same, with the top apps for each |
@@ -66,6 +67,24 @@ cooldown):
 
 Turn recording off with `diskclean record --uninstall`, alerts with `diskclean alerts off`.
 Per-app CPU covers your own apps; system processes such as WindowServer only count in the total.
+
+## Menu bar (`diskclean bar`)
+
+Shows CPU and free disk in the menu bar, for example `29% · 74G` (a ⚠ appears when
+memory pressure is critical, disk is under 30 GB or the battery drains while
+plugged in). Its menu lists CPU, memory, battery, disk and the busiest apps right
+now, and has Open diskclean, What happened today, and switches for recording,
+alerts and starting at login. No window, no Dock icon; about 1% of one core.
+
+`diskclean bar --install` starts it now and at every login; `--uninstall` removes it.
+
+## Desktop app extras
+
+- **Disk > Browse**: open any watched folder (or your home folder) and drill
+  down, biggest first, with Show in Finder and Move to Trash (asks first; the
+  item stays in the Trash until you empty it).
+- **Docker > Images**: every image with size, age and whether a container uses
+  it, with a Delete button (`docker rmi`, asks first) for unused ones.
 
 ## Live dashboard (`diskclean live`)
 

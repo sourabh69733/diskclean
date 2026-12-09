@@ -37,7 +37,7 @@ fn state_file() -> PathBuf {
 fn plist_file() -> PathBuf {
     sys::home().join(format!("Library/LaunchAgents/{LABEL}.plist"))
 }
-fn alerts_off_file() -> PathBuf {
+pub fn alerts_off_file() -> PathBuf {
     sys::home().join(".config/diskclean/alerts-off")
 }
 
@@ -154,7 +154,7 @@ extern "C" {
 }
 
 /// Total (busy, all) CPU ticks of all cores since boot.
-fn cpu_ticks() -> Option<(u64, u64)> {
+pub fn cpu_ticks() -> Option<(u64, u64)> {
     const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
     let (mut count, mut info, mut info_count) = (0u32, std::ptr::null_mut::<i32>(), 0u32);
     // SAFETY: the kernel fills `info` with `info_count` integers (4 per core:

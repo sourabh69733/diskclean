@@ -30,3 +30,10 @@ PLIST
 # Ad-hoc signature so macOS runs the copied binary.
 codesign --force --sign - "$app" >/dev/null 2>&1 || true
 echo "Installed: diskclean (command) and $app"
+
+# Restart the menu bar item so it runs the new build.
+BAR="$HOME/Library/LaunchAgents/local.diskclean.bar.plist"
+if [ -f "$BAR" ]; then
+  launchctl bootout "gui/$(id -u)/local.diskclean.bar" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$BAR" && echo "Restarted the menu bar item."
+fi
