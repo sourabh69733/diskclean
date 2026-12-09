@@ -411,8 +411,8 @@ impl eframe::App for Gui {
                     View::Processes => self.procs(ui),
                     View::Power => self.power(ui, &slow),
                     View::Network => self.network(ui),
-                    View::Docker => {}
-                    View::Disk => {}
+                    View::Docker => self.docker(ui, &slow),
+                    View::Disk => self.disk(ui, &slow),
                 });
             });
         self.modals(ui.ctx());
@@ -951,7 +951,182 @@ impl Gui {
 
     // ------------------------------------------------------------ docker
 
+    fn docker(&mut self, ui: &mut Ui, slow: &Slow) {
+        self.header(ui, "Docker", false);
+        let Some(d) = slow.docker.as_ref() else {
+            muted(ui, "Checking Docker…");
+            return;
+        };
+        if !d.running {
+            card(ui, "", |ui| muted(ui, "Docker is not running."));
+            return;
+        }
+        let vm = self.mon.snap.apps.iter().find(|a| a.name.starts_with("Virtual machines")).cloned();
+        ui.columns(2, |c| {
+            card(&mut c[0], "VM ON THIS MAC NOW", |ui| {
+                let cores = vm.as_ref().map_or(0.0, |v| v.cpu / 100.0);
+                big(ui, format!("{cores:.1} cores"), heat(cores as f64 * 25.0));
+                muted(ui, format!("{} memory · includes Claude's Cowork VM", vm.as_ref().map_or("?".into(), |v| gb(v.mem))));
+            });
+            card(&mut c[1], "VM LIMITS", |ui| {
+                big(ui, format!("{} CPUs · {}", d.vm_cpus.map_or("?".into(), |c| c.to_string()), d.vm_mem.map_or("?".into(), gb)), TEXT);
+                muted(ui, "Change in Docker Desktop > Settings > Resources");
+            });
+        });
+        ui.add_space(10.0);
+        card(ui, &format!("RUNNING CONTAINERS ({})", d.containers.len()), |ui| {
+            if d.containers.is_empty() {
+                muted(ui, "None running.");
+            }
+            egui::Grid::new("ctr").striped(true).num_columns(5).spacing([24.0, 6.0]).show(ui, |ui| {
+                if !d.containers.is_empty() {
+                    for h in ["Container", "CPU", "Memory", "Net in / out", "Disk read / write"] {
+                        ui.label(RichText::new(h).strong().color(MUTED));
+                    }
+                    ui.end_row();
+                }
+                for c in &d.containers {
+                    ui.label(&c.name);
+                    ui.label(RichText::new(format!("{:.1}%", c.cpu)).color(heat(c.cpu as f64 / 4.0)));
+                    ui.label(&c.mem);
+                    ui.label(&c.net);
+                    ui.label(&c.block);
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(10.0);
+        let df = d.df.clone();
+        card(ui, "DOCKER DISK USE", |ui| {
+            egui::Grid::new("df").striped(true).num_columns(4).spacing([30.0, 6.0]).show(ui, |ui| {
+                for h in ["Type", "Size", "Count", "Can free"] {
+                    ui.label(RichText::new(h).strong().color(MUTED));
+                }
+                ui.end_row();
+                for r in &df {
+                    ui.label(&r.kind);
+                    ui.label(size(r.size));
+                    muted(ui, format!("{} total, {} in use", r.count, r.active));
+                    ui.label(RichText::new(if r.reclaimable > 0 { size(r.reclaimable) } else { "·".into() }).color(YELLOW));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
+            if ui.button("Free Docker build cache…").clicked() {
+                self.confirm_clean = Some((
+                    "Free Docker build cache?".into(),
+                    vec!["clean".into(), "--yes".into(), "--only".into(), "docker-cache".into()],
+                    "Runs `docker builder prune`. Images and containers stay; the next task image build is slower once.".into(),
+                ));
+            }
+        });
+    }
+
     // ------------------------------------------------------------ disk
+
+    fn disk(&mut self, ui: &mut Ui, slow: &Slow) {
+        self.header(ui, "Disk", false);
+        let s = &self.mon.snap;
+        let hist = &self.mon.hist;
+        ui.columns(2, |c| {
+            card(&mut c[0], "SPACE", |ui| {
+                if let Some(d) = &slow.disk {
+                    let pct = d.used as f64 * 100.0 / d.total.max(1) as f64;
+                    let col = if d.avail < 30 << 30 { RED } else if d.avail < 60 << 30 { YELLOW } else { GREEN };
+                    big(ui, format!("{} free", gb(d.avail)), col);
+                    muted(ui, format!("of {} · {pct:.0}% full", gb(d.total)));
+                    meter(ui, pct / 100.0, col, 12.0);
+                }
+            });
+            card(&mut c[1], "ACTIVITY", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("read {}", rate(s.read))).color(GREEN));
+                    ui.label(RichText::new(format!("write {}", rate(s.write))).color(BLUE));
+                });
+                graph(ui, "disk2", &[(&hist.read, GREEN, 1.0), (&hist.write, BLUE, 1.0)], 70.0, None, "B/s");
+            });
+        });
+        ui.add_space(10.0);
+
+        let now = sys::now();
+        let when = match (slow.spots_scanning, slow.spots_at) {
+            (true, Some(t)) => format!("measured {}, measuring again (1 to 3 min)…", crate::fmt::ago(now - t)),
+            (true, None) | (false, None) => "measuring, this takes 1 to 3 minutes…".to_string(),
+            (false, Some(t)) => format!("measured {}", crate::fmt::ago(now - t)),
+        };
+        let spots = slow.spots.clone();
+        let last_report = slow.last_report;
+        let mut rescan = false;
+        card(ui, &format!("WATCHED PLACES · {when}"), |ui| {
+            if let Some(t) = last_report {
+                muted(ui, format!("Change is since the last `diskclean` report ({}).", crate::fmt::ago(now - t)));
+            }
+            egui::Grid::new("spots").striped(true).num_columns(6).spacing([22.0, 6.0]).show(ui, |ui| {
+                for h in ["Place", "Size", "Change", "Last write", "How to free", ""] {
+                    ui.label(RichText::new(h).strong().color(MUTED));
+                }
+                ui.end_row();
+                for sp in &spots {
+                    ui.label(&sp.label).on_hover_text(&sp.path);
+                    ui.label(RichText::new(size(sp.bytes)).strong());
+                    match sp.before {
+                        Some(b) if sp.bytes > b + (100 << 20) => ui.label(RichText::new(format!("+{}", size(sp.bytes - b))).color(RED)),
+                        Some(b) if b > sp.bytes + (100 << 20) => ui.label(RichText::new(format!("-{}", size(b - sp.bytes))).color(GREEN)),
+                        Some(_) => ui.label(RichText::new("·").color(MUTED)),
+                        None => ui.label(""),
+                    };
+                    muted(ui, if sp.newest > 0 { crate::fmt::age(now - sp.newest) } else { String::new() });
+                    muted(ui, &sp.hint);
+                    if ui.small_button("Show in Finder").clicked() {
+                        let _ = std::process::Command::new("open").arg("-R").arg(sys::expand(&sp.path)).spawn();
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
+            if ui.add_enabled(!slow.spots_scanning, egui::Button::new("Measure again")).clicked() {
+                rescan = true;
+            }
+        });
+        if rescan {
+            self.mon.wants.rescan.store(true, Relaxed);
+        }
+        ui.add_space(10.0);
+        let (mut preview, mut clean) = (false, false);
+        card(ui, "CLEAN UP", |ui| {
+            muted(ui, "Safe items: Docker build cache, dangling images, old temp folders, npm/pip/uv/Gradle/Homebrew caches. Nothing else is touched.");
+            ui.horizontal(|ui| {
+                preview = ui.button("Preview what would be cleaned").clicked();
+                clean = ui.add(egui::Button::new(RichText::new("Clean safe items…").color(Color32::BLACK)).fill(ACCENT)).clicked();
+            });
+        });
+        ui.add_space(10.0);
+        card(ui, "BUSIEST DISK USERS NOW", |ui| {
+            let mut w: Vec<&App> = s.apps.iter().filter(|a| a.read + a.write > 0).collect();
+            w.sort_by(|a, b| (b.read + b.write).cmp(&(a.read + a.write)));
+            if w.is_empty() {
+                muted(ui, "Quiet.");
+            }
+            egui::Grid::new("io").num_columns(3).spacing([30.0, 6.0]).show(ui, |ui| {
+                for a in w.iter().take(8) {
+                    ui.label(&a.name);
+                    ui.label(RichText::new(format!("read {}", rate(a.read))).color(GREEN));
+                    ui.label(RichText::new(format!("write {}", rate(a.write))).color(BLUE));
+                    ui.end_row();
+                }
+            });
+        });
+        if preview {
+            self.start_job("Clean preview", &["clean", "--dry-run"]);
+        }
+        if clean {
+            self.confirm_clean = Some((
+                "Clean safe items?".into(),
+                vec!["clean".into(), "--yes".into()],
+                "Deletes caches and temp files that rebuild themselves: Docker build cache, dangling images, temp folders older than a day, and npm, pip, uv, Gradle, Homebrew and Go caches.".into(),
+            ));
+        }
+    }
 
     // ------------------------------------------------------------ actions
 
