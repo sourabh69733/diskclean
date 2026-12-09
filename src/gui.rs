@@ -26,6 +26,7 @@ const PURPLE: Color32 = Color32::from_rgb(190, 120, 235);
 #[derive(Clone, Copy, PartialEq)]
 enum View {
     Overview,
+    History,
     Apps,
     Processes,
     Power,
@@ -34,8 +35,9 @@ enum View {
     Disk,
 }
 
-const VIEWS: [(View, &str, &str); 7] = [
+const VIEWS: [(View, &str, &str); 8] = [
     (View::Overview, "◉", "Overview"),
+    (View::History, "◷", "History"),
     (View::Apps, "▦", "Apps"),
     (View::Processes, "≡", "Processes"),
     (View::Power, "⚡", "Power"),
@@ -76,6 +78,9 @@ struct Gui {
     last: Instant,
     paused: bool,
     shot: Option<(String, Instant, bool)>,
+    hist_hours: i64,
+    /// Samples and alerts from `diskclean record`, reloaded every minute.
+    hist: Option<(Instant, Vec<crate::record::Sample>, Vec<crate::record::Alert>)>,
 }
 
 pub fn run(_raw: &[String]) -> Result<(), String> {
@@ -123,6 +128,8 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 last: Instant::now(),
                 paused: false,
                 shot,
+                hist_hours: 24,
+                hist: None,
             };
             g.set_view(view);
             Ok(Box::new(g))
@@ -256,6 +263,45 @@ fn graph(ui: &mut Ui, id: &str, series: &[(&VecDeque<u64>, Color32, f64)], heigh
     });
 }
 
+/// Graph over clock time: x is hours relative to now. `shade` draws faint bands.
+fn time_plot(ui: &mut Ui, id: &str, series: &[(&Vec<Vec<[f64; 2]>>, Color32)], shade: &[Vec<[f64; 2]>], hours: i64, ymax: Option<f64>, unit: &'static str) {
+    let now = sys::now();
+    let mut p = Plot::new(id)
+        .height(150.0)
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
+        .show_background(false)
+        .include_x(-(hours as f64))
+        .include_x(0.0)
+        .include_y(0.0)
+        .y_axis_min_width(40.0)
+        .x_axis_formatter(move |m, _| crate::past::clock(now + (m.value * 3600.0) as i64))
+        .y_axis_formatter(move |m, _| fmt_unit(m.value, unit))
+        .label_formatter(move |h| {
+            let v = match h {
+                egui_plot::HoverPosition::NearDataPoint { position, .. } => position,
+                egui_plot::HoverPosition::Elsewhere { position } => position,
+            };
+            Some(format!("{}\n{}", crate::past::clock(now + (v.x * 3600.0) as i64), fmt_unit(v.y, unit)))
+        });
+    if let Some(m) = ymax {
+        p = p.include_y(m);
+    }
+    p.show(ui, |pu| {
+        for (i, seg) in shade.iter().enumerate() {
+            pu.line(Line::new(format!("shade{i}"), PlotPoints::from(seg.clone())).color(Color32::from_rgba_unmultiplied(235, 190, 70, 30)).width(0.0).fill(0.0).fill_alpha(0.12));
+        }
+        for (k, (segs, c)) in series.iter().enumerate() {
+            for (i, seg) in segs.iter().enumerate() {
+                pu.line(Line::new(format!("s{k}_{i}"), PlotPoints::from(seg.clone())).color(*c).width(1.5).fill(0.0).fill_alpha(0.15));
+            }
+        }
+    });
+}
+
 fn fmt_unit(v: f64, unit: &str) -> String {
     match unit {
         "%" => format!("{v:.0}%"),
@@ -267,6 +313,7 @@ fn fmt_unit(v: f64, unit: &str) -> String {
             }
         }
         "W" => format!("{v:.1} W"),
+        "GB" => format!("{v:.0} GB"),
         _ => format!("{v:.1}"),
     }
 }
@@ -373,7 +420,10 @@ fn save_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<()> {
 
 impl eframe::App for Gui {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.paused && self.last.elapsed() >= Duration::from_millis(1000) {
+        // Hidden or minimized: stop collecting until the window is back.
+        let hidden = ctx.input(|i| i.viewport().minimized == Some(true) || i.viewport().occluded == Some(true));
+        self.mon.wants.idle.store(hidden || self.paused, Relaxed);
+        if !hidden && !self.paused && self.last.elapsed() >= Duration::from_millis(1000) {
             self.mon.refresh();
             self.last = Instant::now();
         }
@@ -407,6 +457,7 @@ impl eframe::App for Gui {
                 let slow = slow_arc.lock().unwrap();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.view {
                     View::Overview => self.overview(ui, &slow),
+                    View::History => self.history(ui),
                     View::Apps => self.apps(ui),
                     View::Processes => self.procs(ui),
                     View::Power => self.power(ui, &slow),
@@ -430,6 +481,7 @@ impl Gui {
             };
         }
         self.mon.wants.net.store(v == View::Network, Relaxed);
+        self.mon.wants.energy_fast.store(v == View::Power, Relaxed);
         if v == View::Disk {
             monitor::want_spots(&self.mon);
         }
@@ -633,6 +685,145 @@ impl Gui {
             self.filter = name;
             self.set_view(View::Processes);
         }
+    }
+
+    // ------------------------------------------------------------ history
+
+    fn history(&mut self, ui: &mut Ui) {
+        use crate::past::{self, clock, core_time, span};
+        use crate::record;
+        if self.hist.as_ref().is_none_or(|(t, _, _)| t.elapsed() > Duration::from_secs(60)) {
+            self.hist = Some((Instant::now(), record::load_samples(), record::load_alerts()));
+        }
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("History").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (h, l) in [(168, "7 days"), (24, "24 hours"), (6, "6 hours")] {
+                    if ui.selectable_label(self.hist_hours == h, l).clicked() {
+                        self.hist_hours = h;
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+        let installed = record::installed();
+        let mut turn_on = false;
+        if !installed {
+            card(ui, "BACKGROUND RECORDING IS OFF", |ui| {
+                ui.label("Turn it on to keep one sample a minute, even when this window is closed. It costs about 0.04 s of CPU a minute and also sends alerts (disk almost full, battery draining while plugged in, an app using 2+ cores for 10 minutes).");
+                turn_on = ui.add(egui::Button::new(RichText::new("Turn on recording").color(Color32::BLACK)).fill(ACCENT)).clicked();
+            });
+            ui.add_space(10.0);
+        }
+        if turn_on {
+            self.start_job("Background recording", &["record", "--install"]);
+            self.hist = None;
+        }
+        let Some((_, samples, alerts)) = &self.hist else { return };
+        let hours = self.hist_hours;
+        let now = sys::now();
+        let from = now - hours * 3600;
+        let sum = past::summarize(samples, alerts.iter().map(|a| record::Alert { time: a.time, key: a.key.clone(), text: a.text.clone() }).collect(), hours);
+        if sum.samples == 0 {
+            card(ui, "", |ui| muted(ui, "No samples in this range yet. They appear one a minute once recording is on."));
+            return;
+        }
+        muted(ui, format!("{} samples, recorded for {} (asleep or off the rest).", sum.samples, span(sum.awake)));
+        ui.add_space(4.0);
+
+        ui.columns(4, |c| {
+            card(&mut c[0], "CPU", |ui| {
+                big(ui, format!("{:.0}% avg", sum.cpu_avg), heat(sum.cpu_avg as f64));
+                muted(ui, format!("peak {:.0}% at {}", sum.cpu_peak.0, clock(sum.cpu_peak.1)));
+            });
+            card(&mut c[1], "MEMORY", |ui| {
+                big(ui, format!("{:.0}% avg", sum.mem_avg_pct), heat(sum.mem_avg_pct as f64));
+                muted(ui, format!("swap up to {}{}", past::gb(sum.swap_max), if sum.pressure_high > 0 { format!(" · pressure high {}", span(sum.pressure_high)) } else { String::new() }));
+            });
+            card(&mut c[2], "BATTERY", |ui| {
+                if sum.on_battery > 0 {
+                    big(ui, format!("{}% used", sum.battery_used), if sum.battery_avg_w > 15.0 { YELLOW } else { GREEN });
+                    muted(ui, format!("{} on battery · avg {:.1} W", span(sum.on_battery), sum.battery_avg_w));
+                } else {
+                    big(ui, "plugged in", TEXT);
+                    muted(ui, "never on battery in this range");
+                }
+            });
+            card(&mut c[3], "DISK FREE", |ui| {
+                let d = sum.disk_last as i64 - sum.disk_first as i64;
+                let (t, col) = if d < 0 { (format!("-{}", past::gb(d.unsigned_abs())), RED) } else { (format!("+{}", past::gb(d as u64)), GREEN) };
+                big(ui, t, col);
+                muted(ui, format!("{} -> {}", past::gb(sum.disk_first), past::gb(sum.disk_last)));
+            });
+        });
+        ui.add_space(10.0);
+
+        let pts: Vec<&record::Sample> = samples.iter().filter(|x| x.time >= from).collect();
+        // Split lines at gaps so sleep does not draw a straight line across.
+        let series = |f: &dyn Fn(&record::Sample) -> Option<f64>| -> Vec<Vec<[f64; 2]>> {
+            let mut segs: Vec<Vec<[f64; 2]>> = vec![Vec::new()];
+            let mut last_t = None;
+            for x in &pts {
+                if last_t.is_some_and(|t| x.time - t > record::MAX_GAP) {
+                    segs.push(Vec::new());
+                }
+                last_t = Some(x.time);
+                if let Some(v) = f(x) {
+                    segs.last_mut().unwrap().push([(x.time - now) as f64 / 3600.0, v]);
+                }
+            }
+            segs.retain(|s| !s.is_empty());
+            segs
+        };
+        let cpu = series(&|x| Some(x.cpu as f64));
+        let mem = series(&|x| (x.mem_total > 0).then(|| x.mem_used as f64 * 100.0 / x.mem_total as f64));
+        let bat = series(&|x| x.battery.map(f64::from));
+        let disk = series(&|x| (x.disk_free > 0).then(|| x.disk_free as f64 / (1u64 << 30) as f64));
+        // Unplugged stretches, shaded on the battery graph.
+        let unplugged = series(&|x| (!x.on_ac).then_some(100.0));
+        ui.columns(2, |c| {
+            card(&mut c[0], "CPU %", |ui| time_plot(ui, "h_cpu", &[(&cpu, ACCENT)], &[], hours, Some(100.0), "%"));
+            card(&mut c[1], "MEMORY USED %", |ui| time_plot(ui, "h_mem", &[(&mem, PURPLE)], &[], hours, Some(100.0), "%"));
+        });
+        ui.add_space(10.0);
+        ui.columns(2, |c| {
+            card(&mut c[0], "BATTERY % (shaded: unplugged)", |ui| time_plot(ui, "h_bat", &[(&bat, GREEN)], &unplugged, hours, Some(100.0), "%"));
+            card(&mut c[1], "DISK FREE (GB)", |ui| time_plot(ui, "h_disk", &[(&disk, BLUE)], &[], hours, None, "GB"));
+        });
+        ui.add_space(10.0);
+
+        ui.columns(3, |c| {
+            let list = |ui: &mut Ui, v: &[(String, f64)], color: Color32| {
+                if v.is_empty() {
+                    muted(ui, "nothing yet");
+                }
+                let max = v.first().map_or(1.0, |x| x.1).max(1.0);
+                for (a, cs) in v.iter().filter(|(_, cs)| *cs >= 30.0).take(8) {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(a).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(core_time(*cs)).strong());
+                        });
+                    });
+                    meter(ui, cs / max, color, 4.0);
+                }
+            };
+            card(&mut c[0], "MOST CPU TIME (heat)", |ui| list(ui, &sum.top_cpu, ACCENT));
+            card(&mut c[1], "CPU TIME ON BATTERY (drain)", |ui| list(ui, &sum.top_cpu_battery, YELLOW));
+            card(&mut c[2], "ALERTS", |ui| {
+                if sum.alerts.is_empty() {
+                    muted(ui, "none in this range");
+                }
+                for a in sum.alerts.iter().rev().take(8) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(clock(a.time)).color(MUTED));
+                        ui.label(&a.text);
+                    });
+                }
+            });
+        });
+        ui.add_space(6.0);
+        muted(ui, "Per-app CPU covers your own apps; system processes such as WindowServer are only in the total.");
     }
 
     // ------------------------------------------------------------ tables
@@ -873,7 +1064,7 @@ impl Gui {
                     });
                 }
             });
-            card(&mut c[1], "BATTERY USE BY APP (energy impact, last 10 s)", |ui| {
+            card(&mut c[1], "BATTERY USE BY APP (energy impact, updates every 10 s)", |ui| {
                 let list: Vec<&App> = apps.iter().filter(|a| a.energy > 0.0).take(25).collect();
                 let total: f32 = list.iter().map(|a| a.energy).sum::<f32>().max(0.1);
                 if list.is_empty() {

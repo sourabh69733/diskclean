@@ -24,6 +24,9 @@ This builds the command into `~/.local/bin/diskclean` and the desktop app into
 | `diskclean stale` | Work folders untouched for 14+ days (add `--delete` to remove them) |
 | `diskclean history` | Free space over past runs and what grew the most |
 | `diskclean app` | Desktop window (same as opening diskclean.app) |
+| `diskclean record --install` | Record one sample a minute in the background and send alerts |
+| `diskclean past --hours 24` | What happened: CPU, memory, battery, disk and which apps used the most |
+| `diskclean alerts` | Recent alerts; `alerts off`, `alerts on`, `alerts test` |
 | `diskclean live` | Live dashboard: CPU, memory, battery, energy per app, network, Docker, disk |
 | `diskclean sys` | One plain-text snapshot of the same, with the top apps for each |
 
@@ -34,7 +37,35 @@ Run `diskclean help` for all options.
 A native window with the same seven views as `live`, plus graphs you can hover,
 sortable tables (click a column), a filter box, Quit buttons (they ask first),
 "Show in Finder" for watched places, and buttons to preview and run the safe clean.
-It uses about 1 to 5% of one core and about 120 MB of memory.
+It uses about 10% of one core while visible and about 120 MB of memory, and stops
+collecting while the window is hidden or minimized. Energy per app updates every
+30 s (every 10 s on the Power view); Docker limits every 5 minutes.
+
+## History and alerts (`diskclean record`)
+
+`diskclean record --install` adds a launchd agent (`local.diskclean.record`) that
+runs `diskclean record` every minute, even when no window is open. Each run costs
+about 0.04 s of CPU and appends one line to `~/.local/share/diskclean/samples.tsv`
+(kept for two weeks): CPU over the whole minute, memory, swap, battery and watts,
+free disk, network, and the busiest and biggest apps.
+
+See it with `diskclean past` (or `--days 7`) or the History view in the app:
+average and peak CPU, time on battery and percent used, disk change, and which
+apps used the most CPU time, overall and while on battery.
+
+Each run also checks these rules and sends a macOS notification (at most once per
+cooldown):
+
+| Alert | When | Repeats after |
+|---|---|---|
+| Disk almost full | under 30 GB free | 6 h |
+| Draining while plugged in | 3 minutes in a row | 2 h |
+| Memory pressure critical | 3 minutes in a row | 2 h |
+| Heavy battery drain | over 20 W for 5 minutes on battery | 2 h |
+| Busy app | one app on 2+ cores for 10 minutes | 2 h per app |
+
+Turn recording off with `diskclean record --uninstall`, alerts with `diskclean alerts off`.
+Per-app CPU covers your own apps; system processes such as WindowServer only count in the total.
 
 ## Live dashboard (`diskclean live`)
 
