@@ -9,6 +9,7 @@ mod report;
 mod scan;
 mod sys;
 mod sysreport;
+mod tui;
 
 use std::process::ExitCode;
 
@@ -38,6 +39,9 @@ USAGE
       --job-days N            batch jobs untouched for N days (default 7)
   diskclean history           Free space over past runs and what grew.
       -n N                    runs to show (default 20)
+  diskclean live              Live dashboard: CPU, memory, battery, energy per app,
+                              network, Docker, disk. Press ? inside for keys.
+      --interval MS           refresh time (default 1000)
   diskclean sys               One plain-text snapshot of the same, with top apps.
       -n N                    apps per section (default 5)
 
@@ -74,6 +78,7 @@ fn main() -> ExitCode {
         "stale" | "s" => report::stale(rest),
         "clean" | "c" => clean::run(rest),
         "history" | "h" => history::show(rest),
+        "live" | "l" => tui::run(rest),
         "sys" => sysreport::run(rest),
         "help" | "-h" | "--help" => {
             print!("{HELP}");

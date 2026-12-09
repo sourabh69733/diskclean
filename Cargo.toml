@@ -5,6 +5,7 @@ edition = "2021"
 description = "See where disk space goes on macOS and clean it safely"
 
 [dependencies]
+ratatui = "0.30"
 sysinfo = { version = "0.40", default-features = false, features = ["system", "network"] }
 
 [profile.release]
