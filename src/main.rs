@@ -8,6 +8,7 @@ mod paths;
 mod report;
 mod scan;
 mod sys;
+mod sysreport;
 
 use std::process::ExitCode;
 
@@ -37,6 +38,8 @@ USAGE
       --job-days N            batch jobs untouched for N days (default 7)
   diskclean history           Free space over past runs and what grew.
       -n N                    runs to show (default 20)
+  diskclean sys               One plain-text snapshot of the same, with top apps.
+      -n N                    apps per section (default 5)
 
 OPTIONS
   --no-color                  plain output
@@ -71,6 +74,7 @@ fn main() -> ExitCode {
         "stale" | "s" => report::stale(rest),
         "clean" | "c" => clean::run(rest),
         "history" | "h" => history::show(rest),
+        "sys" => sysreport::run(rest),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
             Ok(())
