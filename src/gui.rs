@@ -407,8 +407,8 @@ impl eframe::App for Gui {
                 let slow = slow_arc.lock().unwrap();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.view {
                     View::Overview => self.overview(ui, &slow),
-                    View::Apps => {}
-                    View::Processes => {}
+                    View::Apps => self.apps(ui),
+                    View::Processes => self.procs(ui),
                     View::Power => {}
                     View::Network => {}
                     View::Docker => {}
@@ -642,6 +642,151 @@ impl Gui {
         let t = RichText::new(if active { format!("{label} ▼") } else { label.to_string() }).strong().color(if active { ACCENT } else { MUTED });
         if ui.add(egui::Label::new(t).sense(egui::Sense::click())).clicked() {
             self.sort = s;
+        }
+    }
+
+    fn apps(&mut self, ui: &mut Ui) {
+        self.header(ui, "Apps", true);
+        let list = sorted_apps(&self.mon.snap.apps, self.sort, &self.filter);
+        let total_mem = self.mon.snap.mem_total.max(1) as f64;
+        let mut go = None;
+        let mut quit = None;
+        card(ui, &format!("{} APPS · click a column to sort, a name to see its processes", list.len()), |ui| {
+            TableBuilder::new(ui)
+                .striped(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::remainder().at_least(220.0).clip(true))
+                .columns(Column::exact(80.0), 6)
+                .column(Column::exact(60.0))
+                .header(24.0, |mut h| {
+                    for (l, s) in [("App", Sort::Name), ("Procs", Sort::Count), ("CPU %", Sort::Cpu), ("Memory", Sort::Mem), ("Energy", Sort::Energy), ("Read", Sort::Read), ("Write", Sort::Write)] {
+                        h.col(|ui| self.sort_header(ui, l, s));
+                    }
+                    h.col(|_| {});
+                })
+                .body(|body| {
+                    body.rows(24.0, list.len(), |mut r| {
+                        let a = &list[r.index()];
+                        r.col(|ui| {
+                            if ui.add(egui::Label::new(&a.name).truncate().sense(egui::Sense::click())).clicked() {
+                                go = Some(a.name.clone());
+                            }
+                        });
+                        r.col(|ui| {
+                            muted(ui, a.procs.to_string());
+                        });
+                        r.col(|ui| {
+                            ui.label(RichText::new(format!("{:.1}", a.cpu)).color(heat(a.cpu as f64 / 2.0)));
+                        });
+                        r.col(|ui| {
+                            ui.label(RichText::new(size(a.mem)).color(heat(a.mem as f64 * 400.0 / total_mem)));
+                        });
+                        r.col(|ui| {
+                            ui.label(if a.energy > 0.0 { format!("{:.1}", a.energy) } else { "·".into() });
+                        });
+                        r.col(|ui| {
+                            ui.label(rate(a.read));
+                        });
+                        r.col(|ui| {
+                            ui.label(rate(a.write));
+                        });
+                        r.col(|ui| {
+                            if ui.small_button("Quit").on_hover_text("Ask this app to quit").clicked() {
+                                quit = Some(a.clone());
+                            }
+                        });
+                    });
+                });
+        });
+        if let Some(a) = quit {
+            self.confirm = Some((a.name.clone(), monitor::roots(&self.mon.snap.procs, &a)));
+        }
+        if let Some(n) = go {
+            self.filter = n;
+            self.set_view(View::Processes);
+        }
+    }
+
+    fn procs(&mut self, ui: &mut Ui) {
+        self.header(ui, "Processes", true);
+        let f = self.filter.to_lowercase();
+        let s = self.sort;
+        let mut list: Vec<Proc> = self
+            .mon
+            .snap
+            .procs
+            .iter()
+            .filter(|p| f.is_empty() || p.name.to_lowercase().contains(&f) || p.app.to_lowercase().contains(&f))
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            if s == Sort::Name {
+                a.name.to_lowercase().cmp(&b.name.to_lowercase())
+            } else {
+                sort_key_proc(b, s).total_cmp(&sort_key_proc(a, s)).then_with(|| a.pid.cmp(&b.pid))
+            }
+        });
+        let uptime = self.mon.snap.uptime;
+        let mut quit = None;
+        card(ui, &format!("{} PROCESSES", list.len()), |ui| {
+            TableBuilder::new(ui)
+                .striped(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::exact(70.0))
+                .column(Column::remainder().at_least(200.0).clip(true))
+                .column(Column::exact(170.0).clip(true))
+                .columns(Column::exact(78.0), 5)
+                .column(Column::exact(72.0))
+                .column(Column::exact(60.0))
+                .header(24.0, |mut h| {
+                    for (l, s) in [("PID", Sort::Count), ("Process", Sort::Name)] {
+                        h.col(|ui| self.sort_header(ui, l, s));
+                    }
+                    h.col(|ui| {
+                        ui.label(RichText::new("App").strong().color(MUTED));
+                    });
+                    for (l, s) in [("CPU %", Sort::Cpu), ("Memory", Sort::Mem), ("Energy", Sort::Energy), ("Read", Sort::Read), ("Write", Sort::Write)] {
+                        h.col(|ui| self.sort_header(ui, l, s));
+                    }
+                    h.col(|ui| {
+                        ui.label(RichText::new("Running").strong().color(MUTED));
+                    });
+                    h.col(|_| {});
+                })
+                .body(|body| {
+                    body.rows(24.0, list.len(), |mut r| {
+                        let p = &list[r.index()];
+                        r.col(|ui| muted(ui, p.pid.to_string()));
+                        r.col(|ui| {
+                            ui.add(egui::Label::new(&p.name).truncate()).on_hover_text(&p.exe);
+                        });
+                        r.col(|ui| muted(ui, &p.app));
+                        r.col(|ui| {
+                            ui.label(RichText::new(format!("{:.1}", p.cpu)).color(heat(p.cpu as f64 / 2.0)));
+                        });
+                        r.col(|ui| {
+                            ui.label(size(p.mem));
+                        });
+                        r.col(|ui| {
+                            ui.label(if p.energy > 0.0 { format!("{:.1}", p.energy) } else { "·".into() });
+                        });
+                        r.col(|ui| {
+                            ui.label(rate(p.read));
+                        });
+                        r.col(|ui| {
+                            ui.label(rate(p.write));
+                        });
+                        r.col(|ui| muted(ui, if p.runtime > uptime { "·".into() } else { dur(p.runtime) }));
+                        r.col(|ui| {
+                            if ui.small_button("Quit").clicked() {
+                                quit = Some((format!("{} ({})", p.name, p.pid), vec![p.pid]));
+                            }
+                        });
+                    });
+                });
+        });
+        if quit.is_some() {
+            self.confirm = quit;
         }
     }
 
