@@ -17,11 +17,28 @@ pub(super) struct Ask {
     pub question: String,
     /// "auto", "claude" or "codex".
     pub with: String,
-    pub run: Option<Job>,
+    /// This conversation: each question and its run. Follow-ups continue the
+    /// AI's session; "New conversation" starts over.
+    turns: Vec<Turn>,
+    /// Scroll to the newest question once.
+    scroll: bool,
     /// (client name, setup flag, installed, added), read when the view opens.
     pub clients: Option<Vec<(&'static str, &'static str, bool, bool)>>,
     /// Read the client list again once the add/remove job ends.
     reload: bool,
+}
+
+struct Turn {
+    q: String,
+    job: Job,
+}
+
+/// (backend, session id) that `diskclean ask` printed for a finished turn.
+fn session_of(t: &Turn) -> Option<(String, String)> {
+    let out = t.job.out.lock().unwrap();
+    let l = out.lines().find_map(|l| l.strip_prefix("\u{1e}session "))?;
+    let (b, id) = l.split_once(' ')?;
+    Some((b.to_string(), id.trim().to_string()))
 }
 
 /// Runs `diskclean ARGS` and streams its output into a job, line by line.
@@ -35,6 +52,7 @@ fn stream(title: &str, args: Vec<String>) -> Job {
         let child = std::process::Command::new(exe)
             .args(&args)
             .arg("--no-color")
+            .env("DISKCLEAN_ASK_IDS", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -77,14 +95,16 @@ impl Gui {
         if self.ask.clients.is_none() {
             self.ask.clients = Some(ai::clients_state());
         }
-        let busy = self.ask.run.as_ref().is_some_and(|j| !j.done.load(Relaxed));
+        let busy = self.ask.turns.last().is_some_and(|t| !t.job.done.load(Relaxed));
+        let talking = !self.ask.turns.is_empty();
         let mut go = false;
+        let mut fresh = false;
         card(ui, "ASK ABOUT THIS MAC", |ui| {
             ui.horizontal(|ui| {
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.ask.question)
-                        .hint_text("e.g. Why was my laptop hot at 3pm?   (Return to ask)")
-                        .desired_width(ui.available_width() - 250.0),
+                        .hint_text(if talking { "Follow up, e.g. And yesterday?   (Return to send)" } else { "e.g. Why was my laptop hot at 3pm?   (Return to ask)" })
+                        .desired_width(ui.available_width() - if talking { 420.0 } else { 250.0 }),
                 );
                 if std::mem::take(&mut self.focus_filter) {
                     r.request_focus();
@@ -104,8 +124,12 @@ impl Gui {
                         ui.selectable_value(&mut self.ask.with, "claude".to_string(), "Claude");
                         ui.selectable_value(&mut self.ask.with, "codex".to_string(), "Codex");
                     });
-                if ui.add_enabled(!busy, egui::Button::new(RichText::new("  Ask  ").color(Color32::BLACK)).fill(ACCENT)).clicked() {
+                let label = if talking { "  Follow up  " } else { "  Ask  " };
+                if ui.add_enabled(!busy, egui::Button::new(RichText::new(label).color(Color32::BLACK)).fill(ACCENT)).clicked() {
                     go = true;
+                }
+                if talking && ui.add_enabled(!busy, egui::Button::new("New conversation")).clicked() {
+                    fresh = true;
                 }
             });
             ui.add_space(6.0);
@@ -114,38 +138,58 @@ impl Gui {
                     if ui.add_enabled(!busy, egui::Button::new(RichText::new(*ex).size(12.0))).clicked() {
                         self.ask.question = ex.to_string();
                         go = true;
+                        // An example is a new topic.
+                        fresh = true;
                     }
                 }
             });
             ui.add_space(4.0);
             muted(ui, "Uses your own Claude or Codex login, no API key. It reads diskclean's numbers; any cleanup asks you in a macOS dialog first.");
         });
+        if fresh {
+            self.ask.turns.clear();
+        }
         if go && !busy && !self.ask.question.trim().is_empty() {
-            let args = vec!["ask".into(), "--with".into(), self.ask.with.clone(), self.ask.question.trim().to_string()];
-            self.ask.run = Some(stream("Ask", args));
+            let q = self.ask.question.trim().to_string();
+            // Follow up in the same conversation if the picked AI holds it.
+            let with = self.ask.with.clone();
+            let follow = self.ask.turns.iter().rev().find_map(session_of).filter(|(b, _)| with == "auto" || with == *b);
+            let args: Vec<String> = match follow {
+                Some((b, id)) => vec!["ask".into(), "--with".into(), b, "--resume".into(), id, q.clone()],
+                None => {
+                    self.ask.turns.clear();
+                    vec!["ask".into(), "--with".into(), with, q.clone()]
+                }
+            };
+            self.ask.turns.push(Turn { q, job: stream("Ask", args) });
+            self.ask.question.clear();
+            self.ask.scroll = true;
         }
         ui.add_space(10.0);
-        if let Some(j) = &self.ask.run {
-            let done = j.done.load(Relaxed);
-            let text = j.out.lock().unwrap().clone();
-            card(ui, "ANSWER", |ui| {
+        let last = self.ask.turns.len().saturating_sub(1);
+        let mut running = false;
+        for (i, t) in self.ask.turns.iter().enumerate() {
+            let done = t.job.done.load(Relaxed);
+            running |= !done;
+            let text = t.job.out.lock().unwrap().clone();
+            card(ui, "", |ui| {
+                ui.label(RichText::new(&t.q).size(15.0).strong().color(ACCENT));
+                ui.add_space(4.0);
+                let mut body = Vec::new();
+                for l in text.lines() {
+                    if l.starts_with('\u{1e}') {
+                        continue;
+                    } else if l.starts_with("  · ") || l.starts_with("Asking ") || l.starts_with("Following up ") {
+                        muted(ui, l.trim());
+                    } else {
+                        body.push(l);
+                    }
+                }
                 if !done {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         muted(ui, "Thinking… usually 10 to 30 seconds.");
                     });
-                }
-                let mut steps = Vec::new();
-                let mut body = Vec::new();
-                for l in text.lines() {
-                    if l.starts_with("  · ") || l.starts_with("Asking ") {
-                        steps.push(l.trim());
-                    } else {
-                        body.push(l);
-                    }
-                }
-                for s in steps {
-                    muted(ui, s);
                 }
                 let body = body.join("\n");
                 if !body.trim().is_empty() {
@@ -153,11 +197,13 @@ impl Gui {
                     ui.add(egui::Label::new(RichText::new(body.trim()).size(15.0).color(TEXT)).wrap().selectable(true));
                 }
             });
-            if done {
-                ui.ctx().request_repaint_after(Duration::from_secs(5));
-            } else {
-                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            if i == last && std::mem::take(&mut self.ask.scroll) {
+                ui.scroll_to_cursor(Some(egui::Align::Center));
             }
+            ui.add_space(8.0);
+        }
+        if running {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
         ui.add_space(10.0);
         let mut setup = None;

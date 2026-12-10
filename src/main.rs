@@ -70,6 +70,7 @@ USAGE
 
   diskclean ask QUESTION      Ask Claude or Codex about this Mac, e.g. why is it hot?
       --with claude|codex     which AI (default: `ai use`, else Claude, else Codex)
+      -c, --continue          follow up on the last question, e.g. and yesterday?
                               Uses your own claude/codex login; no API key.
   diskclean ai                Which AI tools have diskclean added.
   diskclean ai setup          Add diskclean to Claude Code, Codex, Claude Desktop

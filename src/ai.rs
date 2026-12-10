@@ -226,27 +226,52 @@ fn step_text(tool: &str) -> &'static str {
     }
 }
 
+/// The last conversation, so `ask --continue` can pick it up.
+fn session_file() -> PathBuf {
+    crate::record::data_dir().join("ask-session.json")
+}
+
+/// (backend, session id) of the last conversation.
+fn last_session() -> Option<(String, String)> {
+    let v = read_json(&session_file());
+    Some((v["backend"].as_str()?.to_string(), v["id"].as_str()?.to_string()))
+}
+
+fn backend_key(b: Backend) -> &'static str {
+    match b {
+        Backend::Claude => "claude",
+        Backend::Codex => "codex",
+    }
+}
+
 /// Puts one question to Claude or Codex with diskclean attached. Prints each
-/// tool it uses, then the answer.
-pub fn ask(question: &str, choice: &str) -> Result<(), String> {
+/// tool it uses, then the answer. With `resume`, it continues that
+/// conversation, so follow-ups like "and yesterday?" make sense.
+pub fn ask(question: &str, choice: &str, resume: Option<&str>) -> Result<(), String> {
     let (backend, bin) = pick(choice)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.display().to_string();
     let dir = crate::record::data_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    println!("{}", dim(&format!("Asking {}…", backend.name())));
+    println!("{}", dim(&format!("{} {}…", if resume.is_some() { "Following up with" } else { "Asking" }, backend.name())));
     let mut cmd = clean_cmd(&bin);
     cmd.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     match backend {
         Backend::Claude => {
             let cfg = json!({"mcpServers": {"diskclean": {"command": exe, "args": ["mcp"]}}}).to_string();
             cmd.args(["-p", question, "--mcp-config", &cfg, "--strict-mcp-config", "--allowedTools", "mcp__diskclean", "--tools", ""])
-                .args(["--append-system-prompt", ASK_RULES, "--no-session-persistence", "--output-format", "stream-json", "--verbose"]);
+                .args(["--append-system-prompt", ASK_RULES, "--output-format", "stream-json", "--verbose"]);
+            if let Some(id) = resume {
+                cmd.args(["--resume", id]);
+            }
         }
         Backend::Codex => {
             let esc = exe.replace('\\', "\\\\").replace('"', "\\\"");
-            cmd.args(["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "--json", "-c"])
-                .arg(format!("mcp_servers={{diskclean={{command=\"{esc}\",args=[\"mcp\"],default_tools_approval_mode=\"approve\"}}}}"))
-                .arg(format!("{ASK_RULES}\n\nQuestion: {question}"));
+            let server = format!("mcp_servers={{diskclean={{command=\"{esc}\",args=[\"mcp\"],default_tools_approval_mode=\"approve\"}}}}");
+            match resume {
+                // `exec resume` has no --sandbox flag; the config key does the same.
+                Some(id) => cmd.args(["exec", "resume", "--skip-git-repo-check", "--json", "-c", "sandbox_mode=\"read-only\"", "-c", &server, id]).arg(format!("Follow-up question: {question}")),
+                None => cmd.args(["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--json", "-c", &server]).arg(format!("{ASK_RULES}\n\nQuestion: {question}")),
+            };
         }
     }
     let mut child = cmd.spawn().map_err(|e| format!("could not start {}: {e}", bin.display()))?;
@@ -260,8 +285,12 @@ pub fn ask(question: &str, choice: &str) -> Result<(), String> {
     });
     let mut answer: Option<String> = None;
     let mut failed: Option<String> = None;
+    let mut session: Option<String> = None;
     for line in BufReader::new(child.stdout.take().ok_or("no output")?).lines().map_while(Result::ok) {
         let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
+        if let Some(id) = m["session_id"].as_str().or(m["thread_id"].as_str()) {
+            session = Some(id.to_string());
+        }
         match backend {
             Backend::Claude => match m["type"].as_str() {
                 Some("assistant") => {
@@ -297,6 +326,13 @@ pub fn ask(question: &str, choice: &str) -> Result<(), String> {
     match (answer, failed) {
         (Some(a), _) if !a.trim().is_empty() => {
             println!("\n{}", a.trim());
+            if let Some(id) = session {
+                let _ = fs::write(session_file(), json!({"backend": backend_key(backend), "id": id}).to_string());
+                // The app reads this to send follow-ups to this conversation.
+                if std::env::var_os("DISKCLEAN_ASK_IDS").is_some() {
+                    println!("\u{1e}session {} {id}", backend_key(backend));
+                }
+            }
             Ok(())
         }
         (_, Some(f)) => Err(format!("{} failed: {}", backend.name(), f.trim())),
@@ -308,13 +344,31 @@ pub fn ask(question: &str, choice: &str) -> Result<(), String> {
 }
 
 pub fn ask_cmd(raw: &[String]) -> Result<(), String> {
-    let a = Args::parse(raw, &["--with"], &["--no-color"])?;
+    let a = Args::parse(raw, &["--with", "--resume"], &["--no-color", "--continue", "-c"])?;
     let q = a.pos.join(" ");
     if q.trim().is_empty() {
-        return Err("usage: diskclean ask \"why is my laptop hot?\" [--with claude|codex]".into());
+        return Err("usage: diskclean ask \"why is my laptop hot?\" [--with claude|codex] [--continue]".into());
     }
-    let choice = a.get("--with").map(str::to_lowercase).unwrap_or_else(saved_choice);
-    ask(&q, &choice)
+    let with = a.get("--with").map(str::to_lowercase);
+    // A follow-up goes to the AI that holds the conversation.
+    let (choice, resume) = if let Some(id) = a.get("--resume") {
+        (with.unwrap_or_else(saved_choice), Some(id.to_string()))
+    } else if a.has("--continue") || a.has("-c") {
+        match last_session() {
+            Some((b, id)) if with.as_deref().is_none_or(|w| w == "auto" || w == b) => (b, Some(id)),
+            Some(_) => {
+                println!("{}", dim("The last conversation was with the other AI; starting a new one."));
+                (with.unwrap_or_else(saved_choice), None)
+            }
+            None => {
+                println!("{}", dim("No earlier conversation; starting a new one."));
+                (with.unwrap_or_else(saved_choice), None)
+            }
+        }
+    } else {
+        (with.unwrap_or_else(saved_choice), None)
+    };
+    ask(&q, &choice, resume.as_deref())
 }
 
 /// (name, setup flag, installed, diskclean added) for each AI tool.

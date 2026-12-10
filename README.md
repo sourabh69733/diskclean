@@ -119,7 +119,17 @@ diskclean ask "why is my laptop hot?"
 diskclean ask --with codex "what drained my battery today?"
 ```
 
-The app has the same in its Ask AI view (⌘9), and the menu bar has "Ask AI…".
+Follow-ups remember the conversation:
+
+```bash
+diskclean ask "what used the most CPU in the last hour?"
+diskclean ask -c "and is that normal for it?"
+```
+
+The app has the same in its Ask AI view (⌘9): after the first answer, the box
+sends follow-ups until you press "New conversation". The menu bar has "Ask AI…".
+Conversations are saved like any other Claude Code or Codex session (folder
+`~/.local/share/diskclean`), so they also show in their own resume lists.
 
 To use diskclean inside the AI tools themselves:
 
