@@ -133,3 +133,26 @@ pub fn clear_status() {
         eprint!("\r\x1b[2K");
     }
 }
+
+/// The installed desktop app.
+pub fn app_bundle() -> PathBuf {
+    home().join("Applications/diskclean.app")
+}
+
+/// The app's own binary (has the desktop UI).
+#[cfg(not(feature = "gui"))]
+pub fn app_exe() -> PathBuf {
+    app_bundle().join("Contents/MacOS/diskclean")
+}
+
+/// The menu bar helper inside the app. It has its own bundle id, so macOS
+/// does not mistake the menu bar item for the app and swallow "open".
+#[cfg(feature = "gui")]
+pub fn bar_bundle() -> PathBuf {
+    app_bundle().join("Contents/Helpers/diskclean-bar.app")
+}
+
+#[cfg(feature = "gui")]
+pub fn bar_exe() -> PathBuf {
+    bar_bundle().join("Contents/MacOS/diskclean")
+}

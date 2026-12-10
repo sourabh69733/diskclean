@@ -48,7 +48,33 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# Ad-hoc signature so macOS runs the copied binary.
+# Menu bar helper: the same program in its own small app (own bundle id, no
+# Dock icon). Run as the main app, the menu bar item made macOS think the app
+# was already open, so "Open diskclean" showed no window.
+helper="$app/Contents/Helpers/diskclean-bar.app"
+mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
+put target/release/diskclean "$helper/Contents/MacOS/diskclean"
+cp "$app/Contents/Resources/AppIcon.icns" "$helper/Contents/Resources/AppIcon.icns"
+cat > "$helper/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>diskclean menu bar</string>
+  <key>CFBundleIdentifier</key><string>local.diskclean.bar</string>
+  <key>CFBundleExecutable</key><string>diskclean</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSUIElement</key><true/>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+</dict>
+</plist>
+PLIST
+
+# Ad-hoc signatures so macOS runs the copied binaries (inner app first).
+codesign --force --sign - "$helper" >/dev/null 2>&1 || true
 codesign --force --sign - "$app" >/dev/null 2>&1 || true
 # Make Finder and the Dock pick up a changed icon.
 touch "$app"
@@ -56,7 +82,14 @@ echo "Installed: diskclean (command) and $app"
 
 # Restart the menu bar item so it runs the new build.
 BAR="$HOME/Library/LaunchAgents/local.diskclean.bar.plist"
+was_running=$(pgrep -f "diskclean bar" >/dev/null && echo yes || true)
+pkill -f "diskclean bar" 2>/dev/null || true
 if [ -f "$BAR" ]; then
+  # Point the login item at the helper (older installs used the main app).
+  sed -i '' "s#<string>[^<]*/diskclean</string><string>bar</string>#<string>$helper/Contents/MacOS/diskclean</string><string>bar</string>#" "$BAR"
   launchctl bootout "gui/$(id -u)/local.diskclean.bar" 2>/dev/null || true
   launchctl bootstrap "gui/$(id -u)" "$BAR" && echo "Restarted the menu bar item."
+elif [ -n "$was_running" ]; then
+  sleep 1
+  open -g -a "$helper" --args bar && echo "Restarted the menu bar item."
 fi

@@ -86,9 +86,10 @@ fn main() -> ExitCode {
     fmt::init_color(!no_color);
 
     // Started as a Mac app bundle with no arguments: open the window.
-    let in_bundle = std::env::current_exe().is_ok_and(|e| e.to_string_lossy().contains(".app/Contents/MacOS/"));
-    if in_bundle && args.iter().all(|a| a.starts_with("-psn")) {
-        args = vec!["app".to_string()];
+    let exe = std::env::current_exe().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    if exe.contains(".app/Contents/MacOS/") && args.iter().all(|a| a.starts_with("-psn")) {
+        let cmd = if exe.contains("diskclean-bar.app/") { "bar" } else { "app" };
+        args = vec![cmd.to_string()];
     }
     let (cmd, rest) = match args.split_first() {
         Some((c, r)) if !c.starts_with('-') || c == "-h" || c == "--help" || c == "-V" || c == "--version" => {
@@ -138,7 +139,7 @@ fn main() -> ExitCode {
 /// installed diskclean.app, which carries the UI.
 #[cfg(not(feature = "gui"))]
 fn in_app(cmd: &[&str], rest: &[String]) -> Result<(), String> {
-    let exe = sys::home().join("Applications/diskclean.app/Contents/MacOS/diskclean");
+    let exe = sys::app_exe();
     if !exe.exists() {
         return Err("this build has no desktop UI and diskclean.app is not installed. Run ./install.sh.".into());
     }

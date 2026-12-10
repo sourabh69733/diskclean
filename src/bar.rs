@@ -207,7 +207,7 @@ impl Bar {
 
     /// Opens diskclean.app (or focuses it when already open), else runs `diskclean app`.
     fn open_app(view: Option<&str>) {
-        let bundle = sys::home().join("Applications/diskclean.app");
+        let bundle = sys::app_bundle();
         let mut c = if bundle.exists() {
             let mut c = std::process::Command::new("open");
             if let Some(v) = view {
@@ -300,9 +300,9 @@ fn single_instance() -> Option<fs::File> {
 }
 
 fn write_plist() -> Result<(), String> {
-    // The app's copy has the menu bar code; the terminal command may not.
-    let app = sys::home().join("Applications/diskclean.app/Contents/MacOS/diskclean");
-    let exe = if app.exists() { app } else { std::env::current_exe().map_err(|e| e.to_string())? };
+    // The helper app, never the main app's binary (see sys::bar_bundle).
+    let helper = sys::bar_exe();
+    let exe = if helper.exists() { helper } else { std::env::current_exe().map_err(|e| e.to_string())? };
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -345,6 +345,21 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         }
         Some(x) => return Err(format!("unknown option for bar: {x} (use --install or --uninstall)")),
         None => {}
+    }
+    // Run inside the helper app so macOS keeps it apart from the main app.
+    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    if sys::bar_exe().exists() && me != sys::bar_exe().canonicalize().ok() {
+        let ok = std::process::Command::new("open")
+            .args(["-g", "-a"])
+            .arg(sys::bar_bundle())
+            .args(["--args", "bar"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return Err("could not start the menu bar helper".into());
+        }
+        println!("Menu bar item started.");
+        return Ok(());
     }
     let Some(_lock) = single_instance() else {
         println!("The diskclean menu bar item is already running.");
