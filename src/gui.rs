@@ -3,6 +3,7 @@
 mod explore;
 mod images;
 mod keys;
+mod ask;
 pub use keys::global_key;
 
 use crate::fmt::{dur, gb, rate, size};
@@ -39,9 +40,10 @@ enum View {
     Network,
     Docker,
     Disk,
+    Ask,
 }
 
-const VIEWS: [(View, &str, &str); 8] = [
+const VIEWS: [(View, &str, &str); 9] = [
     (View::Overview, "◉", "Overview"),
     (View::History, "◷", "History"),
     (View::Apps, "▦", "Apps"),
@@ -50,6 +52,7 @@ const VIEWS: [(View, &str, &str); 8] = [
     (View::Network, "⇅", "Network"),
     (View::Docker, "◈", "Docker"),
     (View::Disk, "▤", "Disk"),
+    (View::Ask, "◇", "Ask AI"),
 ];
 
 
@@ -91,6 +94,7 @@ struct Gui {
     /// Set by the global ⌃⌥D handler.
     hotkey_hit: Arc<AtomicBool>,
     _hotkeys: Option<global_hotkey::GlobalHotKeyManager>,
+    ask: ask::Ask,
 }
 
 /// Apps started from Finder or launchd get a bare PATH; add the usual tool
@@ -155,6 +159,7 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 focus_filter: false,
                 hotkey_hit: Arc::new(AtomicBool::new(false)),
                 _hotkeys: None,
+                ask: ask::Ask::default(),
             };
             g._hotkeys = keys::register_global(&cc.egui_ctx, &g.hotkey_hit);
             g.set_view(view);
@@ -428,6 +433,7 @@ impl eframe::App for Gui {
                     View::Network => self.network(ui),
                     View::Docker => self.docker(ui, &slow),
                     View::Disk => self.disk(ui, &slow),
+                    View::Ask => self.ask_view(ui),
                 });
             });
         self.modals(ui.ctx());

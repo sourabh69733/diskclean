@@ -103,6 +103,7 @@ struct Bar {
     top: Vec<MenuItem>,
     open: MenuItem,
     history: MenuItem,
+    ask: MenuItem,
     record: CheckMenuItem,
     alerts: CheckMenuItem,
     login: CheckMenuItem,
@@ -130,6 +131,7 @@ impl Bar {
                 )),
             ),
             history: MenuItem::new("What happened today…", true, None),
+            ask: MenuItem::new("Ask AI…", true, None),
             record: CheckMenuItem::new("Record history every minute", true, record::installed(), None),
             alerts: CheckMenuItem::new("Alerts", true, !record::alerts_off_file().exists(), None),
             login: CheckMenuItem::new("Show this at login", true, plist_file().exists(), None),
@@ -154,6 +156,7 @@ impl Bar {
         let _ = menu.append(&sep());
         let _ = menu.append(&self.open);
         let _ = menu.append(&self.history);
+        let _ = menu.append(&self.ask);
         let _ = menu.append(&sep());
         let _ = menu.append(&self.record);
         let _ = menu.append(&self.alerts);
@@ -243,6 +246,8 @@ impl Bar {
             el.exit();
         } else if e.id == *self.open.id() {
             Bar::open_app(None);
+        } else if e.id == *self.ask.id() {
+            Bar::open_app(Some("9"));
         } else if e.id == *self.history.id() {
             Bar::open_app(Some("2"));
         } else if e.id == *self.record.id() {

@@ -108,11 +108,52 @@ alerts and starting at login. No window, no Dock icon; about 1% of one core.
 - **Docker > Images**: every image with size, age and whether a container uses
   it, with a Delete button (`docker rmi`, asks first) for unused ones.
 
+## Ask AI (Claude or Codex)
+
+diskclean can answer questions about this Mac through Claude or Codex, using
+your own `claude` / `codex` login. No API key; API key variables are removed
+from the environment so your plan is used.
+
+```bash
+diskclean ask "why is my laptop hot?"
+diskclean ask --with codex "what drained my battery today?"
+```
+
+The app has the same in its Ask AI view (⌘9), and the menu bar has "Ask AI…".
+
+To use diskclean inside the AI tools themselves:
+
+```bash
+diskclean ai setup          # asks for Claude Code, Codex, Claude Desktop
+diskclean ai                # shows which have it
+diskclean ai remove         # undoes it
+diskclean ai use claude     # or codex, or auto (Claude, else Codex)
+diskclean ai hide-names on  # keep folder and process paths from the AI
+```
+
+How it works: `diskclean mcp` is an MCP server with these tools.
+
+| Tool | Gives |
+|---|---|
+| `status_now` | CPU, memory, battery, disk, busiest apps with their normal level, warnings |
+| `history` | any time range: heat, battery drain, disk change, busiest hours, alerts |
+| `unusual` | what is far above this Mac's own normal (last 7 days) |
+| `disk_forecast` | use per day, days until 10 GB left, folders that grew |
+| `clean_plan` | what can be cleaned, safe or review |
+| `process_info` | what a process is, its app, CPU, memory, parent |
+| `docker` | VM, containers, image and cache space |
+| `clean_preview` | the exact list for given ids, and a one-time token; deletes nothing |
+| `clean_run` | shows you a macOS dialog with that list; cleans only if you click Clean |
+
+The numbers (normal levels, forecast, unusual) are worked out by diskclean
+itself; the AI only reads and explains them. `diskclean mcp call TOOL [JSON]`
+runs one tool by hand.
+
 ## Keyboard shortcuts (desktop app)
 
 | Keys | What |
 |---|---|
-| ⌘1 … ⌘8 | Switch view |
+| ⌘1 … ⌘9 | Switch view (⌘9 is Ask AI) |
 | ⌘F | Filter apps and processes by name |
 | Esc | Leave or clear the filter, close a popup, go up a folder in Browse |
 | ↑ ↓ | Select a row in Apps, Processes or Browse |
