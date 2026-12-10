@@ -1,3 +1,4 @@
+mod ai;
 #[cfg(feature = "gui")]
 mod bar;
 mod brain;
@@ -67,6 +68,15 @@ USAGE
                               --uninstall removes it.
   diskclean alerts [on|off|test]   List recent alerts, or turn them on/off.
 
+  diskclean ask QUESTION      Ask Claude or Codex about this Mac, e.g. why is it hot?
+      --with claude|codex     which AI (default: `ai use`, else Claude, else Codex)
+                              Uses your own claude/codex login; no API key.
+  diskclean ai                Which AI tools have diskclean added.
+  diskclean ai setup          Add diskclean to Claude Code, Codex, Claude Desktop
+                              (asks for each; or --claude-code --codex
+                              --claude-desktop --all). `ai remove` undoes it.
+  diskclean ai use auto|claude|codex   Which AI `ask` uses.
+  diskclean ai hide-names on|off       Keep folder and process paths from the AI.
   diskclean mcp               The MCP server those tools start (stdin/stdout).
       call TOOL [JSON]        run one tool and print the result
 
@@ -118,6 +128,8 @@ fn main() -> ExitCode {
         "past" | "p" => past::run(rest),
         "alerts" => record::alerts(rest),
         "mcp" => mcp::run(rest),
+        "ai" => ai::run(rest),
+        "ask" => ai::ask_cmd(rest),
         #[cfg(feature = "gui")]
         "bar" => bar::run(rest),
         #[cfg(not(feature = "gui"))]
