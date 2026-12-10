@@ -314,6 +314,25 @@ pub fn run(raw: &[String]) -> Result<(), String> {
 
 fn execute(it: &Item) {
     sys::status(&format!("Cleaning {}…", it.what));
+    let Some(result) = execute_quiet(it) else { return };
+    sys::clear_status();
+    match result {
+        Ok(msg) => println!("  {} {}{}", green("✓"), pad(&it.id, 17), dim(&msg)),
+        Err(msg) => println!("  {} {}{}", red("✗"), pad(&it.id, 17), msg),
+    }
+}
+
+/// What cleaning `it` does: the folders it removes or the Docker command it runs.
+pub fn targets(it: &Item) -> Vec<String> {
+    match &it.action {
+        Action::Remove(paths) => paths.iter().map(|p| sys::short(p)).collect(),
+        Action::Docker(args) => vec![format!("docker {}", args.join(" "))],
+        Action::Blocked => Vec::new(),
+    }
+}
+
+/// Cleans one item without printing. `None` when it is blocked.
+pub fn execute_quiet(it: &Item) -> Option<Result<String, String>> {
     let result = match &it.action {
         Action::Docker(args) => match sys::run("docker", args, Duration::from_secs(1800)) {
             Some(out) => Ok(out.lines().rev().find(|l| l.starts_with("Total")).unwrap_or("done").trim().to_string()),
@@ -331,13 +350,9 @@ fn execute(it: &Item) {
                 Some(first) => Err(format!("{} of {} failed, e.g. {first}", failed.len(), paths.len())),
             }
         }
-        Action::Blocked => return,
+        Action::Blocked => return None,
     };
-    sys::clear_status();
-    match result {
-        Ok(msg) => println!("  {} {}{}", green("✓"), pad(&it.id, 17), dim(&msg)),
-        Err(msg) => println!("  {} {}{}", red("✗"), pad(&it.id, 17), msg),
-    }
+    Some(result)
 }
 
 /// Deletes a file or folder, first making read-only folders writable

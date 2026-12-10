@@ -8,6 +8,7 @@ mod fmt;
 #[cfg(feature = "gui")]
 mod gui;
 mod history;
+mod mcp;
 mod monitor;
 mod past;
 mod paths;
@@ -66,6 +67,8 @@ USAGE
                               --uninstall removes it.
   diskclean alerts [on|off|test]   List recent alerts, or turn them on/off.
 
+  diskclean mcp               The MCP server those tools start (stdin/stdout).
+      call TOOL [JSON]        run one tool and print the result
 
 OPTIONS
   --no-color                  plain output
@@ -114,6 +117,7 @@ fn main() -> ExitCode {
         "record" => record::run(rest),
         "past" | "p" => past::run(rest),
         "alerts" => record::alerts(rest),
+        "mcp" => mcp::run(rest),
         #[cfg(feature = "gui")]
         "bar" => bar::run(rest),
         #[cfg(not(feature = "gui"))]
