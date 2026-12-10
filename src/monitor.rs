@@ -290,7 +290,7 @@ impl Monitor {
                 Proc {
                     pid,
                     ppid: p.parent().map_or(0, |x| x.as_u32()),
-                    app: app_name(&name, p.exe()),
+                    app: app_of(pid, &name, p.exe()),
                     exe: p.exe().map(|e| e.display().to_string()).unwrap_or_default(),
                     name,
                     cpu: p.cpu_usage(),
@@ -356,6 +356,50 @@ impl Monitor {
 }
 
 /// Top-level app a process belongs to: the outermost `.app` bundle in its path.
+const VM_PROCESS: &str = "com.apple.Virtualization.VirtualMachine";
+pub const DOCKER_VM: &str = "Docker VM";
+
+/// Like `app_name`, but names each virtual machine after the app that started
+/// it (Docker, Claude, ...). All VMs run as the same Apple process.
+pub fn app_of(pid: u32, name: &str, exe: Option<&Path>) -> String {
+    if name != VM_PROCESS {
+        return app_name(name, exe);
+    }
+    static OWNERS: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+    let mut g = OWNERS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if let Some(n) = m.get(&pid) {
+        return n.clone();
+    }
+    let owner = sys::run("launchctl", &["print", &format!("pid/{pid}")], Duration::from_secs(3)).and_then(|o| vm_owner(&o));
+    let n = vm_label(owner.as_deref());
+    // A pid is only reused after its VM is gone; drop stale entries now and then.
+    if m.len() > 64 {
+        m.clear();
+    }
+    m.insert(pid, n.clone());
+    n
+}
+
+/// Bundle id of the app a VM belongs to, from `launchctl print pid/N`.
+fn vm_owner(out: &str) -> Option<String> {
+    out.lines().find_map(|l| l.trim().strip_prefix("bundle ID = ")).map(|b| b.trim().to_string())
+}
+
+fn vm_label(bundle: Option<&str>) -> String {
+    match bundle {
+        Some("com.docker.docker") => DOCKER_VM.to_string(),
+        Some(b) if b.contains("anthropic") || b.contains("claude") => "Claude VM (Cowork)".to_string(),
+        Some(b) if !b.is_empty() => {
+            let last = b.rsplit('.').next().unwrap_or(b);
+            let mut c = last.chars();
+            let cap: String = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
+            format!("{cap} VM")
+        }
+        _ => "Virtual machine".to_string(),
+    }
+}
+
 pub fn app_name(name: &str, exe: Option<&Path>) -> String {
     if let Some(p) = exe {
         let s = p.to_string_lossy();
@@ -368,8 +412,8 @@ pub fn app_name(name: &str, exe: Option<&Path>) -> String {
             };
         }
     }
-    if name == "com.apple.Virtualization.VirtualMachine" {
-        return "Virtual machines (Docker, Claude)".to_string();
+    if name == VM_PROCESS {
+        return "Virtual machine".to_string();
     }
     if name.starts_with("python") || name.starts_with("Python") {
         return "Python".to_string();
@@ -493,7 +537,7 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
             return;
         }
         s.lock().unwrap().spots_scanning = true;
-        let spots = spot_sizes();
+        let spots = spot_sizes(4);
         save_spot_cache(&spots);
         let last = history::last().map(|h| h.time);
         let mut s = s.lock().unwrap();
@@ -762,10 +806,10 @@ fn parse_docker_stats(out: &str) -> Vec<Container> {
     v
 }
 
-fn spot_sizes() -> Vec<SpotSize> {
+fn spot_sizes(threads: usize) -> Vec<SpotSize> {
     let spots = paths::spots();
     let roots: Vec<_> = spots.iter().map(|s| s.path.clone()).collect();
-    let stats = scan::measure_with(&roots, 4, true);
+    let stats = scan::measure_with(&roots, threads, true);
     let before = history::last().map(|h| h.values).unwrap_or_default();
     let mut v: Vec<SpotSize> = spots
         .iter()
@@ -789,6 +833,14 @@ fn spot_sizes() -> Vec<SpotSize> {
 /// Watched folder sizes are slow to measure, so the last result is kept on disk.
 fn spot_cache_file() -> std::path::PathBuf {
     sys::home().join(".local/share/diskclean/spots.tsv")
+}
+
+/// Measures every watched place on one low-priority thread and refreshes
+/// the app's cache.
+pub fn measure_spots() -> Vec<SpotSize> {
+    let v = spot_sizes(1);
+    save_spot_cache(&v);
+    v
 }
 
 fn save_spot_cache(spots: &[SpotSize]) {
@@ -870,7 +922,10 @@ pub fn insights(snap: &Snap, slow: &Slow, hist: &History) -> Vec<(Level, String)
         v.push((if avg >= 85.0 { Level::Bad } else { Level::Warn }, format!("CPU busy ({avg:.0}% for 30 s){who}. This is what heats the laptop.")));
     }
     for a in by_cpu.iter().take(3) {
-        if a.name.starts_with("Virtual machines") && a.cpu >= 150.0 {
+        if a.name.ends_with(" VM") && a.name != DOCKER_VM && a.cpu >= 150.0 {
+            v.push((Level::Warn, format!("{} is using {:.1} cores.", a.name, a.cpu / 100.0)));
+        }
+        if a.name == DOCKER_VM && a.cpu >= 150.0 {
             let ctr = slow
                 .docker
                 .as_ref()
@@ -1059,10 +1114,21 @@ mod tests {
     }
 
     #[test]
+    fn vm_owner_names() {
+        let b = vm_owner(include_str!("testdata/launchctl_vm.txt"));
+        assert_eq!(b.as_deref(), Some("com.docker.docker"));
+        assert_eq!(vm_label(b.as_deref()), "Docker VM");
+        assert_eq!(vm_label(Some("com.anthropic.claudefordesktop")), "Claude VM (Cowork)");
+        assert_eq!(vm_label(Some("com.utmapp.UTM")), "UTM VM");
+        assert_eq!(vm_label(None), "Virtual machine");
+        assert_eq!(vm_owner("Could not find service"), None);
+    }
+
+    #[test]
     fn app_names() {
         let chrome = Path::new("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)");
         assert_eq!(app_name("Google Chrome Helper (Renderer)", Some(chrome)), "Google Chrome");
-        assert_eq!(app_name("com.apple.Virtualization.VirtualMachine", None), "Virtual machines (Docker, Claude)");
+        assert_eq!(app_name("com.apple.Virtualization.VirtualMachine", None), "Virtual machine");
         assert_eq!(app_name("python3.12", None), "Python");
         assert_eq!(app_name("com.docker.backend", None), "Docker");
         assert_eq!(app_name("zsh", None), "zsh");

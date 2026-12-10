@@ -74,9 +74,21 @@ cooldown):
 | Memory pressure critical | 3 minutes in a row | 2 h |
 | Heavy battery drain | over 20 W for 5 minutes on battery | 2 h |
 | Busy app | one app on 2+ cores for 10 minutes | 2 h per app |
+| Disk filling fast | free space fell 5+ GB within an hour | 2 h |
+| Disk shrinking | free space fell 10+ GB within a day | 12 h |
+| Folder growing | a watched place grew 5+ GB in about a day | 20 h per place |
 
 Turn recording off with `diskclean record --uninstall`, alerts with `diskclean alerts off`.
 Per-app CPU covers your own apps; system processes such as WindowServer only count in the total.
+
+Folder growth comes from a sweep of the watched places that the recorder starts
+every 6 hours when plugged in (once a day on battery). It runs as its own
+low-priority process on one thread: about 2 minutes of CPU and 8 MB per sweep.
+Results go to `~/.local/share/diskclean/spot-history.tsv` (30 days) and show in
+`diskclean past` and the History view under "Watched places that changed".
+
+Virtual machines are named after the app that started them ("Docker VM",
+"Claude VM (Cowork)"), looked up with `launchctl print pid/<pid>`.
 
 ## Menu bar (`diskclean bar`)
 

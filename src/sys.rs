@@ -156,3 +156,17 @@ pub fn bar_bundle() -> PathBuf {
 pub fn bar_exe() -> PathBuf {
     bar_bundle().join("Contents/MacOS/diskclean")
 }
+
+/// An exclusive lock on `~/.local/share/diskclean/<name>`, held while the file
+/// stays open. `None` when another process holds it.
+pub fn lock(name: &str) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, op: i32) -> i32;
+    }
+    let dir = home().join(".local/share/diskclean");
+    let _ = std::fs::create_dir_all(&dir);
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(name)).ok()?;
+    // LOCK_EX | LOCK_NB
+    (unsafe { flock(f.as_raw_fd(), 2 | 4) } == 0).then_some(f)
+}

@@ -71,6 +71,8 @@ struct Gui {
     paused: bool,
     shot: Option<(String, Instant, bool)>,
     hist_hours: i64,
+    /// The recorder's measurements of watched places (every 6 hours).
+    hist_spots: Vec<crate::record::SpotRec>,
     /// Samples and alerts from `diskclean record`, reloaded every minute.
     hist: Option<(Instant, Vec<crate::record::Sample>, Vec<crate::record::Alert>)>,
     explore: Option<explore::Explorer>,
@@ -129,6 +131,7 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 paused: false,
                 shot,
                 hist_hours: 24,
+                hist_spots: Vec::new(),
                 hist: None,
                 explore: None,
                 images: images::Images::default(),
@@ -579,7 +582,7 @@ impl Gui {
             });
             card(&mut c[2], "DOCKER", |ui| match slow.docker.as_ref() {
                 Some(d) if d.running => {
-                    let vm = s.apps.iter().find(|a| a.name.starts_with("Virtual machines"));
+                    let vm = s.apps.iter().find(|a| a.name == monitor::DOCKER_VM);
                     let cores = vm.map_or(0.0, |v| v.cpu / 100.0);
                     big(ui, format!("{cores:.1} cores"), heat(cores as f64 * 25.0));
                     muted(ui, format!("{} running container(s)", d.containers.len()));
@@ -634,6 +637,7 @@ impl Gui {
         use crate::record;
         if self.hist.as_ref().is_none_or(|(t, _, _)| t.elapsed() > Duration::from_secs(60)) {
             self.hist = Some((Instant::now(), record::load_samples(), record::load_alerts()));
+            self.hist_spots = record::load_spot_history();
         }
         ui.horizontal(|ui| {
             ui.heading(RichText::new("History").strong());
@@ -762,6 +766,21 @@ impl Gui {
                 }
             });
         });
+        let grew = past::folder_growth(&self.hist_spots, from);
+        if !grew.is_empty() {
+            ui.add_space(10.0);
+            card(ui, "WATCHED PLACES THAT CHANGED", |ui| {
+                egui::Grid::new("grew").num_columns(3).spacing([24.0, 6.0]).show(ui, |ui| {
+                    for (label, a, b) in grew.iter().take(8) {
+                        let (t, col) = if b >= a { (format!("+{}", gb(b - a)), RED) } else { (format!("-{}", gb(a - b)), GREEN) };
+                        ui.label(RichText::new(t).color(col).strong());
+                        ui.label(label);
+                        muted(ui, format!("{} -> {}", gb(*a), gb(*b)));
+                        ui.end_row();
+                    }
+                });
+            });
+        }
         ui.add_space(6.0);
         muted(ui, "Per-app CPU covers your own apps; system processes such as WindowServer are only in the total.");
     }
@@ -1077,12 +1096,12 @@ impl Gui {
             card(ui, "", |ui| muted(ui, "Docker is not running."));
             return;
         }
-        let vm = self.mon.snap.apps.iter().find(|a| a.name.starts_with("Virtual machines")).cloned();
+        let vm = self.mon.snap.apps.iter().find(|a| a.name == monitor::DOCKER_VM).cloned();
         ui.columns(2, |c| {
             card(&mut c[0], "VM ON THIS MAC NOW", |ui| {
                 let cores = vm.as_ref().map_or(0.0, |v| v.cpu / 100.0);
                 big(ui, format!("{cores:.1} cores"), heat(cores as f64 * 25.0));
-                muted(ui, format!("{} memory · includes Claude's Cowork VM", vm.as_ref().map_or("?".into(), |v| gb(v.mem))));
+                muted(ui, format!("{} memory · Docker's VM only; other VMs are in Apps", vm.as_ref().map_or("?".into(), |v| gb(v.mem))));
             });
             card(&mut c[1], "VM LIMITS", |ui| {
                 big(ui, format!("{} CPUs · {}", d.vm_cpus.map_or("?".into(), |c| c.to_string()), d.vm_mem.map_or("?".into(), gb)), TEXT);

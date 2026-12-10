@@ -132,7 +132,8 @@ pub fn load_samples() -> Vec<Sample> {
 fn tail(path: &PathBuf, n: usize) -> Vec<String> {
     let Ok(mut f) = fs::File::open(path) else { return Vec::new() };
     let len = f.metadata().map_or(0, |m| m.len());
-    let from = len.saturating_sub(64 * 1024);
+    // Sample lines are under 1 KB.
+    let from = len.saturating_sub((n as u64 * 1024).max(64 * 1024));
     let _ = f.seek(SeekFrom::Start(from));
     let mut s = String::new();
     let _ = f.read_to_string(&mut s);
@@ -247,7 +248,7 @@ fn take() -> Result<Sample, String> {
         let start = p.start_time();
         procs.insert(pid, (start, ms));
         let name = p.name().to_string_lossy().to_string();
-        let app = monitor::app_name(&name, p.exe());
+        let app = monitor::app_of(pid, &name, p.exe());
         *apps_mem.entry(app.clone()).or_default() += p.memory();
         if gap {
             continue;
@@ -359,6 +360,36 @@ fn rules(recent: &[Sample]) -> Vec<(String, i64, String)> {
     };
     let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
 
+    // Free space falling fast: compare with the most free in the last hour / day.
+    if last.disk_free > 0 {
+        let peak = |secs: i64| recent.iter().filter(|x| x.time >= last.time - secs && x.disk_free > 0).max_by_key(|x| x.disk_free);
+        let hour = peak(3600).filter(|p| p.disk_free.saturating_sub(last.disk_free) >= 5 << 30);
+        let day = peak(86_400).filter(|p| p.disk_free.saturating_sub(last.disk_free) >= 10 << 30);
+        if let Some(p) = hour {
+            out.push((
+                "disk-fast".into(),
+                2 * 3600,
+                format!(
+                    "Free disk space fell {:.0} GB in the last hour ({:.0} -> {:.0} GB). Something is writing a lot: see diskclean > Processes, Write column.",
+                    gb(p.disk_free - last.disk_free),
+                    gb(p.disk_free),
+                    gb(last.disk_free)
+                ),
+            ));
+        } else if let Some(p) = day {
+            out.push((
+                "disk-drop".into(),
+                12 * 3600,
+                format!(
+                    "Free disk space fell {:.0} GB since {} ({:.0} -> {:.0} GB). Run `diskclean` to see what grew.",
+                    gb(p.disk_free - last.disk_free),
+                    crate::past::clock(p.time),
+                    gb(p.disk_free),
+                    gb(last.disk_free)
+                ),
+            ));
+        }
+    }
     if last.disk_free > 0 && last.disk_free < 30 << 30 {
         out.push(("disk".into(), 6 * 3600, format!("Only {:.0} GB free on disk. Open diskclean to clean up.", gb(last.disk_free))));
     }
@@ -397,15 +428,21 @@ fn notify(text: &str) {
 }
 
 fn check_alerts(now: i64) {
-    if alerts_off_file().exists() {
+    // A day of samples, for the "free space fell" rules.
+    let recent: Vec<Sample> = tail(&samples_file(), 1500).iter().filter_map(|l| Sample::parse(l)).collect();
+    send_alerts(now, rules(&recent));
+}
+
+/// Notifies each alert unless alerts are off or it fired within its cooldown.
+fn send_alerts(now: i64, cands: Vec<(String, i64, String)>) {
+    if alerts_off_file().exists() || cands.is_empty() {
         return;
     }
-    let recent: Vec<Sample> = tail(&samples_file(), 12).iter().filter_map(|l| Sample::parse(l)).collect();
     let fired: Vec<Alert> = tail(&alerts_file(), 200).iter().filter_map(|l| {
         let mut f = l.splitn(3, '\t');
         Some(Alert { time: f.next()?.parse().ok()?, key: f.next()?.to_string(), text: f.next()?.to_string() })
     }).collect();
-    for (key, cooldown, text) in rules(&recent) {
+    for (key, cooldown, text) in cands {
         if fired.iter().any(|a| a.key == key && now - a.time < cooldown) {
             continue;
         }
@@ -414,6 +451,107 @@ fn check_alerts(now: i64) {
             let _ = writeln!(f, "{now}\t{key}\t{}", text.replace(['\t', '\n'], " "));
         }
     }
+}
+
+// ---------------------------------------------------------------- folder growth
+
+/// How often the recorder measures the watched places.
+const SWEEP_EVERY: i64 = 6 * 3600;
+/// Folder growth worth an alert, and over what span.
+const GROW_ALERT: u64 = 5 << 30;
+const KEEP_SPOTS_DAYS: i64 = 30;
+
+pub fn spot_history_file() -> PathBuf {
+    data_dir().join("spot-history.tsv")
+}
+
+/// One measured place: `time  bytes  path  label`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpotRec {
+    pub time: i64,
+    pub bytes: u64,
+    pub path: String,
+    pub label: String,
+}
+
+impl SpotRec {
+    fn parse(l: &str) -> Option<SpotRec> {
+        let mut f = l.splitn(4, '\t');
+        Some(SpotRec { time: f.next()?.parse().ok()?, bytes: f.next()?.parse().ok()?, path: f.next()?.to_string(), label: f.next()?.to_string() })
+    }
+}
+
+pub fn load_spot_history() -> Vec<SpotRec> {
+    fs::read_to_string(spot_history_file()).map(|t| t.lines().filter_map(SpotRec::parse).collect()).unwrap_or_default()
+}
+
+/// Every 6 hours when plugged in; on battery only once a day.
+fn spots_due(now: i64, on_ac: bool) -> bool {
+    let last = tail(&spot_history_file(), 1).first().and_then(|l| SpotRec::parse(l)).map_or(0, |r| r.time);
+    now - last >= if on_ac { SWEEP_EVERY } else { 24 * 3600 }
+}
+
+/// Measuring folders can take a minute, so it runs as its own low-priority
+/// process; the next sample does not wait for it.
+fn start_sweep() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let _ = std::process::Command::new("nice")
+        .args(["-n", "15"])
+        .arg(exe)
+        .args(["record", "--spots"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn sweep_spots() -> Result<(), String> {
+    let Some(_lock) = sys::lock("spots.lock") else { return Ok(()) };
+    let now = sys::now();
+    let spots = monitor::measure_spots();
+    let mut text = String::new();
+    for s in &spots {
+        text.push_str(&format!("{now}\t{}\t{}\t{}\n", s.bytes, s.path.replace('\t', " "), s.label.replace(['\t', '\n'], " ")));
+    }
+    let _ = fs::create_dir_all(data_dir());
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(spot_history_file()).map_err(|e| e.to_string())?;
+    f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    drop(f);
+    let hist = load_spot_history();
+    if hist.first().is_some_and(|r| r.time < now - KEEP_SPOTS_DAYS * 86_400 - 86_400) {
+        let keep: String = hist
+            .iter()
+            .filter(|r| r.time >= now - KEEP_SPOTS_DAYS * 86_400)
+            .map(|r| format!("{}\t{}\t{}\t{}\n", r.time, r.bytes, r.path, r.label))
+            .collect();
+        let _ = fs::write(spot_history_file(), keep);
+    }
+    send_alerts(now, growth_rules(&hist));
+    Ok(())
+}
+
+/// Places that grew 5+ GB over roughly the last day (20 to 48 hours back).
+fn growth_rules(hist: &[SpotRec]) -> Vec<(String, i64, String)> {
+    let Some(latest) = hist.iter().map(|r| r.time).max() else { return Vec::new() };
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let mut out = Vec::new();
+    for now in hist.iter().filter(|r| r.time == latest) {
+        let before = hist
+            .iter()
+            .filter(|r| r.path == now.path && r.time <= latest - 20 * 3600 && r.time >= latest - 48 * 3600)
+            .max_by_key(|r| r.time);
+        if let Some(b) = before {
+            if now.bytes >= b.bytes + GROW_ALERT {
+                let hours = (latest - b.time) / 3600;
+                out.push((
+                    format!("grow:{}", now.path),
+                    20 * 3600,
+                    format!("{} grew {:.1} GB in {hours} hours ({:.1} -> {:.1} GB).", now.label, gb(now.bytes - b.bytes), gb(b.bytes), gb(now.bytes)),
+                ));
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- launchd
@@ -443,6 +581,7 @@ fn install() -> Result<(), String> {
   <key>ProcessType</key><string>Background</string>
   <key>LowPriorityIO</key><true/>
   <key>Nice</key><integer>10</integer>
+  <key>AbandonProcessGroup</key><true/>
   <key>StandardErrorPath</key><string>{}</string>
 </dict>
 </plist>
@@ -481,7 +620,7 @@ fn status() {
 }
 
 pub fn run(raw: &[String]) -> Result<(), String> {
-    let args = Args::parse(raw, &[], &["--install", "--uninstall", "--status"])?;
+    let args = Args::parse(raw, &[], &["--install", "--uninstall", "--status", "--spots"])?;
     if args.has("--install") {
         return install();
     }
@@ -492,9 +631,15 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         status();
         return Ok(());
     }
+    if raw.first().map(String::as_str) == Some("--spots") {
+        return sweep_spots();
+    }
     let s = take()?;
     append(&s);
     check_alerts(s.time);
+    if spots_due(s.time, s.on_ac) {
+        start_sweep();
+    }
     Ok(())
 }
 
@@ -594,6 +739,41 @@ mod tests {
         let mut short: Vec<Sample> = (0..10).map(|i| s(i * 60, busy(3.0))).collect();
         short[4].apps_cpu[0].1 = 1.0;
         assert!(keys(&short).is_empty());
+    }
+
+    #[test]
+    fn disk_falling_fast_or_over_a_day() {
+        let free = |gbs: u64| move |x: &mut Sample| x.disk_free = gbs << 30;
+        // 6 GB in 30 minutes: the fast rule only.
+        let v = vec![s(0, free(80)), s(1800, free(77)), s(3600, free(74))];
+        assert_eq!(keys(&v), vec!["disk-fast"]);
+        // 12 GB over 5 hours: the day rule.
+        let v: Vec<Sample> = (0..=5).map(|h| s(h * 3600, free(86 - h as u64 * 12 / 5))).collect();
+        assert_eq!(keys(&v), vec!["disk-drop"]);
+        // 8 GB over a day, or space that was freed: nothing.
+        let v = vec![s(0, free(82)), s(43_200, free(78)), s(86_000, free(74))];
+        assert!(keys(&v).is_empty());
+        let v = vec![s(0, free(60)), s(3000, free(80))];
+        assert!(keys(&v).is_empty());
+        // Only the last day counts.
+        let v = vec![s(0, free(100)), s(90_000, free(85)), s(91_000, free(84))];
+        assert!(keys(&v).is_empty());
+    }
+
+    #[test]
+    fn folder_growth_over_a_day() {
+        let r = |t: i64, gbs: u64, p: &str| SpotRec { time: t, bytes: gbs << 30, path: p.into(), label: p.into() };
+        let h = 3600;
+        let hist = vec![r(0, 10, "~/a"), r(0, 50, "~/b"), r(6 * h, 12, "~/a"), r(24 * h, 16, "~/a"), r(24 * h, 53, "~/b")];
+        let v = growth_rules(&hist);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].0, "grow:~/a");
+        assert!(v[0].2.contains("grew 6.0 GB in 24 hours"), "{}", v[0].2);
+        // Too recent a comparison point (under 20 h) does not count.
+        assert!(growth_rules(&[r(0, 10, "~/a"), r(10 * h, 20, "~/a")]).is_empty());
+        // Older than 48 h does not count either.
+        assert!(growth_rules(&[r(0, 10, "~/a"), r(60 * h, 20, "~/a")]).is_empty());
+        assert_eq!(SpotRec::parse("5\t7\t~/x y\tMy label"), Some(SpotRec { time: 5, bytes: 7, path: "~/x y".into(), label: "My label".into() }));
     }
 
     #[test]

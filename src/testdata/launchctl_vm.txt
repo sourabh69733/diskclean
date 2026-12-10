@@ -1,0 +1,25 @@
+pid/54203 = {
+	type = pid
+	handle = 54203
+
+	resource coalition = {
+		ID = 1740
+		type = resource
+		state = active
+		active count = 2
+		name = application.com.docker.docker.82939279.82939315
+		bundle ID = com.docker.docker
+	}
+
+	jetsam coalition = {
+		ID = 1741
+		type = jetsam
+		state = active
+		active count = 1
+		name = application.com.docker.docker.82939279.82939315
+		bundle ID = com.docker.docker
+	}
+
+
+	properties = uncorked
+}

@@ -171,6 +171,26 @@ pub fn core_time(cs: f64) -> String {
     }
 }
 
+/// Change of each watched place since `from`: (label, size then, size now),
+/// biggest change first. Uses the recorder's measurements every 6 hours.
+pub fn folder_growth(hist: &[record::SpotRec], from: i64) -> Vec<(String, u64, u64)> {
+    let mut first: HashMap<&str, &record::SpotRec> = HashMap::new();
+    let mut last: HashMap<&str, &record::SpotRec> = HashMap::new();
+    for r in hist.iter().filter(|r| r.time >= from) {
+        first.entry(&r.path).or_insert(r);
+        last.insert(&r.path, r);
+    }
+    let mut v: Vec<(String, u64, u64)> = last
+        .iter()
+        .filter_map(|(p, l)| {
+            let f = first.get(p)?;
+            (f.time < l.time && f.bytes.abs_diff(l.bytes) >= 100 << 20).then(|| (l.label.clone(), f.bytes, l.bytes))
+        })
+        .collect();
+    v.sort_by_key(|(_, a, b)| std::cmp::Reverse(a.abs_diff(*b)));
+    v
+}
+
 pub fn run(raw: &[String]) -> Result<(), String> {
     let args = Args::parse(raw, &["--hours", "--days"], &[])?;
     let hours = match args.get("--days") {
@@ -210,6 +230,14 @@ pub fn run(raw: &[String]) -> Result<(), String> {
     let dtxt = if d < 0 { red(&format!("-{}", gb(d.unsigned_abs()))) } else { green(&format!("+{}", gb(d as u64))) };
     println!("{}     free {} -> {} ({dtxt}), lowest {} at {}", bold("Disk"), gb(s.disk_first), gb(s.disk_last), gb(s.disk_min.0), clock(s.disk_min.1));
     println!("{}  in {}, out {}", bold("Network"), size(s.net_in), size(s.net_out));
+    let grew = folder_growth(&record::load_spot_history(), sys::now() - hours * 3600);
+    if !grew.is_empty() {
+        println!("\n{}", bold("Watched places that changed"));
+        for (label, a, b) in grew.iter().take(8) {
+            let d = if b >= a { red(&format!("+{}", gb(b - a))) } else { green(&format!("-{}", gb(a - b))) };
+            println!("  {}  {label}  {}", rpad(&d, 18), dim(&format!("({} -> {})", gb(*a), gb(*b))));
+        }
+    }
 
     let list = |title: &str, v: &[(String, f64)]| {
         if v.is_empty() {
@@ -236,4 +264,17 @@ pub fn run(raw: &[String]) -> Result<(), String> {
     }
     println!("\n{}", dim("Covers apps you own; system daemons like WindowServer are not counted per app."));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_growth_first_vs_last_in_range() {
+        let r = |t: i64, mb: u64, p: &str| record::SpotRec { time: t, bytes: mb << 20, path: p.into(), label: p.to_uppercase() };
+        let hist = vec![r(0, 900, "a"), r(10, 1000, "a"), r(10, 500, "b"), r(20, 3000, "a"), r(20, 450, "b"), r(20, 200, "c")];
+        let v = folder_growth(&hist, 5);
+        assert_eq!(v, vec![("A".to_string(), 1000 << 20, 3000 << 20)], "b changed under 100 MB, c measured once");
+    }
 }

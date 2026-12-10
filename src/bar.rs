@@ -5,7 +5,6 @@ use crate::fmt::gb;
 use crate::{monitor, record, sys};
 use std::collections::HashMap;
 use std::fs;
-use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -71,7 +70,7 @@ fn collect(proxy: EventLoopProxy<Ev>) {
                 if p.thread_kind().is_some() {
                     continue;
                 }
-                *by.entry(monitor::app_name(&p.name().to_string_lossy(), p.exe())).or_default() += p.cpu_usage() / 100.0;
+                *by.entry(monitor::app_of(p.pid().as_u32(), &p.name().to_string_lossy(), p.exe())).or_default() += p.cpu_usage() / 100.0;
             }
             let mut v: Vec<(String, f32)> = by.into_iter().filter(|x| x.1 >= 0.05).collect();
             v.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -288,16 +287,6 @@ fn set_background() {
     }
 }
 
-/// Holds an exclusive lock so only one menu bar item runs.
-fn single_instance() -> Option<fs::File> {
-    extern "C" {
-        fn flock(fd: i32, op: i32) -> i32;
-    }
-    let _ = fs::create_dir_all(record::data_dir());
-    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(record::data_dir().join("bar.lock")).ok()?;
-    // LOCK_EX | LOCK_NB
-    (unsafe { flock(f.as_raw_fd(), 2 | 4) } == 0).then_some(f)
-}
 
 fn write_plist() -> Result<(), String> {
     // The helper app, never the main app's binary (see sys::bar_bundle).
@@ -361,7 +350,7 @@ pub fn run(raw: &[String]) -> Result<(), String> {
         println!("Menu bar item started.");
         return Ok(());
     }
-    let Some(_lock) = single_instance() else {
+    let Some(_lock) = sys::lock("bar.lock") else {
         println!("The diskclean menu bar item is already running.");
         return Ok(());
     };

@@ -747,7 +747,7 @@ fn docker(f: &mut Frame, area: Rect, ui: &mut Ui, slow: &Slow) {
         return;
     }
     let [top, mid, bot] = Layout::vertical([Constraint::Length(5), Constraint::Min(5), Constraint::Length(8)]).areas(area);
-    let vm = ui.mon.snap.apps.iter().find(|a| a.name.starts_with("Virtual machines"));
+    let vm = ui.mon.snap.apps.iter().find(|a| a.name == monitor::DOCKER_VM);
     let lines = vec![
         Line::from(vec![
             dim("VM limits   "),
@@ -759,7 +759,7 @@ fn docker(f: &mut Frame, area: Rect, ui: &mut Ui, slow: &Slow) {
             Span::styled(vm.map_or("?".into(), |v| format!("{:.0}% CPU ({:.1} cores)", v.cpu, v.cpu / 100.0)), Style::new().fg(heat(vm.map_or(0.0, |v| v.cpu as f64 / 4.0)))),
             Span::raw(vm.map_or(String::new(), |v| format!(",  {} memory", gb(v.mem)))),
         ]),
-        Line::from(dim("Includes every virtual machine (Docker and Claude's Cowork VM).")),
+        Line::from(dim("Docker's VM only; Claude's Cowork VM and others are listed in Apps.")),
     ];
     f.render_widget(Paragraph::new(lines).block(panel("Docker VM")), top);
 
