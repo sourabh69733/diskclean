@@ -1,5 +1,6 @@
 #[cfg(feature = "gui")]
 mod bar;
+mod brain;
 mod clean;
 mod cli;
 mod docker;
@@ -64,6 +65,7 @@ USAGE
                               busiest apps in its menu. --install also starts it at login,
                               --uninstall removes it.
   diskclean alerts [on|off|test]   List recent alerts, or turn them on/off.
+
 
 OPTIONS
   --no-color                  plain output

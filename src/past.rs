@@ -24,6 +24,71 @@ struct Tm {
 
 extern "C" {
     fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    fn mktime(tm: *mut Tm) -> i64;
+}
+
+/// Local time to Unix seconds (month 1-12).
+fn to_unix(year: i32, mon: i32, day: i32, hour: i32, min: i32) -> i64 {
+    let mut tm = Tm { sec: 0, min, hour, mday: day, mon: mon - 1, year: year - 1900, wday: 0, yday: 0, isdst: -1, gmtoff: 0, zone: std::ptr::null() };
+    // SAFETY: mktime only reads and normalizes `tm`.
+    unsafe { mktime(&mut tm) }
+}
+
+/// Seconds east of UTC for local time at `t`.
+pub fn utc_offset(t: i64) -> i64 {
+    local(t).gmtoff
+}
+
+/// Local date and time as "2026-12-10 14:05".
+pub fn stamp(t: i64) -> String {
+    let a = local(t);
+    format!("{}-{:02}-{:02} {:02}:{:02}", a.year + 1900, a.mon + 1, a.mday, a.hour, a.min)
+}
+
+/// Reads a time: "14:05" (today, or yesterday if that is still ahead),
+/// "2026-12-09 14:05", "2026-12-09", "3h" / "2d" (that long ago), "now",
+/// or Unix seconds.
+pub fn parse_time(s: &str, now: i64) -> Option<i64> {
+    let s = s.trim().to_lowercase();
+    let s = s.trim_end_matches(" ago").trim();
+    if s == "now" {
+        return Some(now);
+    }
+    if let Some(n) = s.strip_suffix('h').or(s.strip_suffix("hours")).and_then(|n| n.trim().parse::<f64>().ok()) {
+        return Some(now - (n * 3600.0) as i64);
+    }
+    if let Some(n) = s.strip_suffix('d').or(s.strip_suffix("days")).and_then(|n| n.trim().parse::<f64>().ok()) {
+        return Some(now - (n * 86400.0) as i64);
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        return (n > 1_000_000_000).then_some(n);
+    }
+    let hm = |t: &str| -> Option<(i32, i32)> {
+        let (h, m) = t.split_once(':')?;
+        let (h, m) = (h.trim().parse().ok()?, m.trim().get(..2).unwrap_or(m.trim()).parse().ok()?);
+        ((0..24).contains(&h) && (0..60).contains(&m)).then_some((h, m))
+    };
+    let (date, time) = match s.split_once([' ', 'T', 't']) {
+        Some((d, t)) => (Some(d), Some(t)),
+        None if s.contains('-') => (Some(s), None),
+        None => (None, Some(s)),
+    };
+    let (h, m) = match time {
+        Some(t) => hm(t)?,
+        None => (0, 0),
+    };
+    match date {
+        Some(d) => {
+            let p: Vec<i32> = d.split('-').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+            let [y, mo, da] = p[..] else { return None };
+            ((1..=12).contains(&mo) && (1..=31).contains(&da)).then(|| to_unix(y, mo, da, h, m))
+        }
+        None => {
+            let t = local(now);
+            let today = to_unix(t.year + 1900, t.mon + 1, t.mday, h, m);
+            Some(if today > now + 60 { today - 86400 } else { today })
+        }
+    }
 }
 
 fn local(t: i64) -> Tm {
@@ -87,10 +152,14 @@ pub struct Summary {
 
 pub fn summarize(all: &[Sample], alerts: Vec<Alert>, hours: i64) -> Summary {
     let now = sys::now();
-    let from = now - hours * 3600;
-    let s: Vec<&Sample> = all.iter().filter(|x| x.time >= from).collect();
+    summarize_range(all, alerts, now - hours * 3600, i64::MAX)
+}
+
+/// The same for samples in `[from, to)`.
+pub fn summarize_range(all: &[Sample], alerts: Vec<Alert>, from: i64, to: i64) -> Summary {
+    let s: Vec<&Sample> = all.iter().filter(|x| x.time >= from && x.time < to).collect();
     let mut out = Summary { samples: s.len(), ..Summary::default() };
-    out.alerts = alerts.into_iter().filter(|a| a.time >= from).collect();
+    out.alerts = alerts.into_iter().filter(|a| a.time >= from && a.time < to).collect();
     if s.is_empty() {
         return out;
     }
@@ -269,6 +338,23 @@ pub fn run(raw: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_times() {
+        let now = to_unix(2026, 12, 10, 18, 30);
+        assert_eq!(parse_time("now", now), Some(now));
+        assert_eq!(parse_time("3h", now), Some(now - 3 * 3600));
+        assert_eq!(parse_time("2 days ago", now), Some(now - 2 * 86400));
+        assert_eq!(parse_time("15:00", now), Some(to_unix(2026, 12, 10, 15, 0)));
+        assert_eq!(parse_time("23:10", now), Some(to_unix(2026, 12, 9, 23, 10)), "still ahead today means yesterday");
+        assert_eq!(parse_time("2026-12-09 14:05", now), Some(to_unix(2026, 12, 9, 14, 5)));
+        assert_eq!(parse_time("2026-12-09T14:05:00", now), Some(to_unix(2026, 12, 9, 14, 5)));
+        assert_eq!(parse_time("2026-12-09", now), Some(to_unix(2026, 12, 9, 0, 0)));
+        assert_eq!(stamp(to_unix(2026, 12, 9, 14, 5)), "2026-12-09 14:05");
+        for bad in ["", "25:00", "2026-13-01", "soon", "12"] {
+            assert_eq!(parse_time(bad, now), None, "{bad}");
+        }
+    }
 
     #[test]
     fn folder_growth_first_vs_last_in_range() {
