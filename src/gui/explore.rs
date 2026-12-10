@@ -25,6 +25,8 @@ pub(super) struct Explorer {
     busy: Arc<Mutex<HashSet<PathBuf>>>,
     pub trash: Option<Entry>,
     pub msg: Option<String>,
+    /// Selected row, moved with ↑/↓.
+    sel: Option<PathBuf>,
 }
 
 impl Explorer {
@@ -69,6 +71,13 @@ impl Explorer {
         });
     }
 
+    /// Measures the open folder again.
+    pub fn refresh(&mut self) {
+        let cur = self.current().to_path_buf();
+        self.forget(&cur);
+        self.msg = None;
+    }
+
     /// Drops `p` and every folder above it, whose sizes are now wrong.
     fn forget(&self, p: &Path) {
         let mut c = self.cache.lock().unwrap();
@@ -89,6 +98,8 @@ fn to_trash(p: &Path) -> Result<(), String> {
 impl Gui {
     pub(super) fn explorer(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        let rk = self.row_keys(&ctx);
+        let back = !self.modal_open() && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let Some(ex) = self.explore.as_mut() else { return };
         let cur = ex.current().to_path_buf();
         ex.ensure(&cur, &ctx);
@@ -120,6 +131,28 @@ impl Gui {
 
         let data = ex.cache.lock().unwrap().get(&cur).cloned();
         let busy = ex.busy.lock().unwrap().contains(&cur);
+        let empty = Vec::new();
+        let rows = data.as_ref().map_or(&empty, |d| &d.1);
+        let pos = ex.sel.as_ref().and_then(|p| rows.iter().position(|e| &e.path == p));
+        let sel = keys::step(pos, rows.len(), &rk);
+        let scroll = (sel != pos).then_some(sel).flatten();
+        ex.sel = sel.map(|i| rows[i].path.clone());
+        if let Some(e) = sel.map(|i| &rows[i]) {
+            if rk.enter && e.is_dir {
+                into = Some(e.path.clone());
+            }
+            if rk.delete {
+                ex.trash = Some(e.clone());
+            }
+        }
+        if back {
+            if ex.stack.len() > 1 {
+                go = Some(ex.stack.len() - 2);
+            } else {
+                close = true;
+            }
+        }
+        let mut clicked = None;
         card(ui, "", |ui| {
             let Some((total, list)) = data.as_ref() else {
                 ui.horizontal(|ui| {
@@ -146,9 +179,11 @@ impl Gui {
             ui.add_space(4.0);
             let now = sys::now();
             let max = list.first().map_or(1, |e| e.bytes).max(1);
-            TableBuilder::new(ui)
-                .id_salt("explore")
-                .striped(true)
+            let mut t = TableBuilder::new(ui).id_salt("explore").sense(egui::Sense::click());
+            if let Some(i) = scroll {
+                t = t.scroll_to_row(i, None);
+            }
+            t.striped(true)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .column(Column::remainder().at_least(240.0).clip(true))
                 .column(Column::exact(90.0))
@@ -166,6 +201,7 @@ impl Gui {
                 .body(|body| {
                     body.rows(26.0, list.len(), |mut r| {
                         let e = &list[r.index()];
+                        r.set_selected(sel == Some(r.index()));
                         r.col(|ui| {
                             let icon = if e.is_dir { "▸ " } else { "  " };
                             let t = RichText::new(format!("{icon}{}", e.name)).color(if e.is_dir { TEXT } else { MUTED });
@@ -194,13 +230,18 @@ impl Gui {
                                 ex.trash = Some(e.clone());
                             }
                         });
+                        if r.response().clicked() {
+                            clicked = Some(e.path.clone());
+                        }
                     });
                 });
         });
 
+        if clicked.is_some() {
+            ex.sel = clicked;
+        }
         if refresh {
-            ex.forget(&cur);
-            ex.msg = None;
+            ex.refresh();
         }
         if let Some(p) = into {
             ex.stack.push(p);

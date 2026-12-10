@@ -2,6 +2,8 @@
 
 mod explore;
 mod images;
+mod keys;
+pub use keys::global_key;
 
 use crate::fmt::{dur, gb, rate, size};
 use crate::view::{self, Heat, Row as _, Sort};
@@ -79,6 +81,16 @@ struct Gui {
     images: images::Images,
     /// Reload the image list once the running job ends.
     reload_images: bool,
+    /// Selected row: app name in Apps, pid in Processes (moved with ↑/↓).
+    sel_app: Option<String>,
+    sel_pid: Option<u32>,
+    /// Scroll the selected row into view on the next frame.
+    scroll_sel: bool,
+    show_keys: bool,
+    focus_filter: bool,
+    /// Set by the global ⌃⌥D handler.
+    hotkey_hit: Arc<AtomicBool>,
+    _hotkeys: Option<global_hotkey::GlobalHotKeyManager>,
 }
 
 /// Apps started from Finder or launchd get a bare PATH; add the usual tool
@@ -136,7 +148,15 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 explore: None,
                 images: images::Images::default(),
                 reload_images: false,
+                sel_app: None,
+                sel_pid: None,
+                scroll_sel: false,
+                show_keys: false,
+                focus_filter: false,
+                hotkey_hit: Arc::new(AtomicBool::new(false)),
+                _hotkeys: None,
             };
+            g._hotkeys = keys::register_global(&cc.egui_ctx, &g.hotkey_hit);
             g.set_view(view);
             // Test hook: open the folder browser at a path.
             if let Some(p) = std::env::var("DISKCLEAN_BROWSE").ok().filter(|p| !p.is_empty()) {
@@ -371,6 +391,7 @@ impl eframe::App for Gui {
             self.last = Instant::now();
         }
         ctx.request_repaint_after(Duration::from_millis(1000));
+        self.keys(ctx);
         // Test hook: DISKCLEAN_SHOT=file.bmp saves a screenshot after a few seconds and exits.
         if let Some((path, start, asked)) = &mut self.shot {
             let wait = std::env::var("DISKCLEAN_SHOT_WAIT").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
@@ -435,10 +456,11 @@ impl Gui {
         let s = &self.mon.snap;
         ui.label(RichText::new(format!("{}\n{} cores · up {}", s.cpu_brand, s.cores.len(), dur(s.uptime))).size(12.0).color(MUTED));
         ui.add_space(14.0);
-        for (v, icon, name) in VIEWS {
+        for (i, (v, icon, name)) in VIEWS.into_iter().enumerate() {
             let sel = self.view == v;
             let text = RichText::new(format!("{icon}   {name}")).size(15.0).color(if sel { Color32::WHITE } else { TEXT });
             let b = egui::Button::new(text)
+                .right_text(RichText::new(format!("⌘{}", i + 1)).size(11.0).color(MUTED))
                 .fill(if sel { Color32::from_rgb(40, 70, 95) } else { Color32::TRANSPARENT })
                 .stroke(Stroke::NONE)
                 .min_size(Vec2::new(ui.available_width(), 34.0));
@@ -451,7 +473,10 @@ impl Gui {
             if ui.button(label).clicked() {
                 self.paused = !self.paused;
             }
-            muted(ui, "Updates every second");
+            muted(ui, "Updates every second · Space");
+            if ui.add(egui::Button::new(RichText::new("⌨  Shortcuts  ⌘?").color(MUTED)).frame(false)).clicked() {
+                self.show_keys = true;
+            }
         });
     }
 
@@ -463,7 +488,10 @@ impl Gui {
                     if !self.filter.is_empty() && ui.button("✕").clicked() {
                         self.filter.clear();
                     }
-                    ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter by name").desired_width(220.0));
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter by name  ⌘F").desired_width(220.0));
+                    if std::mem::take(&mut self.focus_filter) {
+                        r.request_focus();
+                    }
                 });
             }
         });
@@ -801,8 +829,31 @@ impl Gui {
         let total_mem = self.mon.snap.mem_total.max(1) as f64;
         let mut go = None;
         let mut quit = None;
-        card(ui, &format!("{} APPS · click a column to sort, a name to see its processes", list.len()), |ui| {
-            TableBuilder::new(ui)
+        let rk = self.row_keys(ui.ctx());
+        let cur = self.sel_app.as_ref().and_then(|n| list.iter().position(|a| &a.name == n));
+        let sel = keys::step(cur, list.len(), &rk);
+        if sel != cur {
+            self.scroll_sel = true;
+        }
+        self.sel_app = sel.map(|i| list[i].name.clone());
+        if let Some(i) = sel {
+            if rk.enter {
+                go = Some(list[i].name.clone());
+            }
+            if rk.delete {
+                quit = Some(list[i].clone());
+            }
+        }
+        let scroll = std::mem::take(&mut self.scroll_sel).then_some(sel).flatten();
+        let mut clicked = None;
+        card(ui, &format!("{} APPS · click a column to sort, a name to see its processes · ↑↓ Return ⌘⌫", list.len()), |ui| {
+            let mut t = TableBuilder::new(ui)
+                .id_salt("apps")
+                .sense(egui::Sense::click());
+            if let Some(i) = scroll {
+                t = t.scroll_to_row(i, None);
+            }
+            t
                 .striped(true)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .column(Column::remainder().at_least(220.0).clip(true))
@@ -817,6 +868,7 @@ impl Gui {
                 .body(|body| {
                     body.rows(24.0, list.len(), |mut r| {
                         let a = &list[r.index()];
+                        r.set_selected(sel == Some(r.index()));
                         r.col(|ui| {
                             if ui.add(egui::Label::new(&a.name).truncate().sense(egui::Sense::click())).clicked() {
                                 go = Some(a.name.clone());
@@ -845,9 +897,15 @@ impl Gui {
                                 quit = Some(a.clone());
                             }
                         });
+                        if r.response().clicked() {
+                            clicked = Some(a.name.clone());
+                        }
                     });
                 });
         });
+        if clicked.is_some() {
+            self.sel_app = clicked;
+        }
         if let Some(a) = quit {
             self.confirm = Some((a.name.clone(), monitor::roots(&self.mon.snap.procs, &a)));
         }
@@ -863,8 +921,26 @@ impl Gui {
         let list: Vec<Proc> = view::sorted(&self.mon.snap.procs, s, &self.filter);
         let uptime = self.mon.snap.uptime;
         let mut quit = None;
-        card(ui, &format!("{} PROCESSES", list.len()), |ui| {
-            TableBuilder::new(ui)
+        let rk = self.row_keys(ui.ctx());
+        let cur = self.sel_pid.and_then(|p| list.iter().position(|x| x.pid == p));
+        let sel = keys::step(cur, list.len(), &rk);
+        if sel != cur {
+            self.scroll_sel = true;
+        }
+        self.sel_pid = sel.map(|i| list[i].pid);
+        if let (Some(i), true) = (sel, rk.delete) {
+            quit = Some((format!("{} ({})", list[i].name, list[i].pid), vec![list[i].pid]));
+        }
+        let scroll = std::mem::take(&mut self.scroll_sel).then_some(sel).flatten();
+        let mut clicked = None;
+        card(ui, &format!("{} PROCESSES · ↑↓ select, ⌘⌫ quit", list.len()), |ui| {
+            let mut t = TableBuilder::new(ui)
+                .id_salt("procs")
+                .sense(egui::Sense::click());
+            if let Some(i) = scroll {
+                t = t.scroll_to_row(i, None);
+            }
+            t
                 .striped(true)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .column(Column::exact(70.0))
@@ -891,6 +967,7 @@ impl Gui {
                 .body(|body| {
                     body.rows(24.0, list.len(), |mut r| {
                         let p = &list[r.index()];
+                        r.set_selected(sel == Some(r.index()));
                         r.col(|ui| muted(ui, p.pid.to_string()));
                         r.col(|ui| {
                             ui.add(egui::Label::new(&p.name).truncate()).on_hover_text(&p.exe);
@@ -917,9 +994,15 @@ impl Gui {
                                 quit = Some((format!("{} ({})", p.name, p.pid), vec![p.pid]));
                             }
                         });
+                        if r.response().clicked() {
+                            clicked = Some(p.pid);
+                        }
                     });
                 });
         });
+        if clicked.is_some() {
+            self.sel_pid = clicked;
+        }
         if quit.is_some() {
             self.confirm = quit;
         }
@@ -1319,6 +1402,7 @@ impl Gui {
     }
 
     fn modals(&mut self, ctx: &egui::Context) {
+        self.shortcuts_modal(ctx);
         self.explorer_modal(ctx);
         self.images_modal(ctx);
         if self.reload_images && self.job.as_ref().is_none_or(|j| j.done.load(Relaxed)) {

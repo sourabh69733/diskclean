@@ -108,6 +108,24 @@ alerts and starting at login. No window, no Dock icon; about 1% of one core.
 - **Docker > Images**: every image with size, age and whether a container uses
   it, with a Delete button (`docker rmi`, asks first) for unused ones.
 
+## Keyboard shortcuts (desktop app)
+
+| Keys | What |
+|---|---|
+| ⌘1 … ⌘8 | Switch view |
+| ⌘F | Filter apps and processes by name |
+| Esc | Leave or clear the filter, close a popup, go up a folder in Browse |
+| ↑ ↓ | Select a row in Apps, Processes or Browse |
+| Return | Apps: show its processes · Browse: open the folder |
+| ⌘⌫ | Quit the selected app or process, or trash the selected item (asks first) |
+| ⌘R | Measure folders again, reload Docker images or history |
+| Space | Pause or resume updates |
+| ⌘W | Close the window |
+| ⌘? | Show this list in the app |
+| ⌃⌥D | From anywhere: open diskclean or bring it to the front |
+
+⌃⌥D works while the menu bar item or the app is running.
+
 ## Live dashboard (`diskclean live`)
 
 Seven views, switch with `1`-`7` or the arrow keys. Press `?` for all keys.

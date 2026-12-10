@@ -34,6 +34,8 @@ struct Stats {
 enum Ev {
     Stats(Box<Stats>),
     Menu(MenuEvent),
+    /// The global ⌃⌥D was pressed.
+    Hotkey,
 }
 
 fn plist_file() -> PathBuf {
@@ -119,7 +121,14 @@ impl Bar {
             bat: info("Battery …"),
             disk: info("Disk …"),
             top: (0..TOP).map(|_| info(" ")).collect(),
-            open: MenuItem::new("Open diskclean", true, None),
+            open: MenuItem::new(
+                "Open diskclean",
+                true,
+                Some(tray_icon::menu::accelerator::Accelerator::new(
+                    tray_icon::menu::accelerator::Modifiers::CONTROL | tray_icon::menu::accelerator::Modifiers::ALT,
+                    tray_icon::menu::accelerator::Code::KeyD,
+                )),
+            ),
             history: MenuItem::new("What happened today…", true, None),
             record: CheckMenuItem::new("Record history every minute", true, record::installed(), None),
             alerts: CheckMenuItem::new("Alerts", true, !record::alerts_off_file().exists(), None),
@@ -272,6 +281,7 @@ impl ApplicationHandler<Ev> for Bar {
         match ev {
             Ev::Stats(s) => self.show(&s),
             Ev::Menu(e) => self.click(el, e),
+            Ev::Hotkey => Bar::open_app(None),
         }
     }
 }
@@ -363,6 +373,19 @@ pub fn run(raw: &[String]) -> Result<(), String> {
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e| {
         let _ = p.send_event(Ev::Menu(e));
     })));
+    // ⌃⌥D from anywhere opens the app. If another program owns the key, the
+    // menu bar still works without it.
+    let hotkeys = global_hotkey::GlobalHotKeyManager::new().ok();
+    if let Some(m) = &hotkeys {
+        if m.register(crate::gui::global_key()).is_ok() {
+            let p = proxy.clone();
+            global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(move |e: global_hotkey::GlobalHotKeyEvent| {
+                if e.state == global_hotkey::HotKeyState::Pressed {
+                    let _ = p.send_event(Ev::Hotkey);
+                }
+            }));
+        }
+    }
     let mut app = Bar::new(proxy);
     el.run_app(&mut app).map_err(|e| e.to_string())
 }
