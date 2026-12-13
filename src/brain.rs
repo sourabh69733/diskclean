@@ -218,6 +218,246 @@ pub fn growth(hist: &[SpotRec], from: i64) -> Vec<(String, u64, u64)> {
     crate::past::folder_growth(hist, from)
 }
 
+/// Name for the power that does not come from app CPU use.
+pub const IDLE: &str = "Screen, Wi-Fi and idle system";
+/// Name for battery used while the Mac was asleep.
+pub const ASLEEP: &str = "While asleep";
+/// CPU the recorder cannot pin on an app: processes of other users
+/// (WindowServer drawing the screen, audio, background daemons) and the
+/// kernel, which also does the memory compression when memory is tight.
+pub const SYSTEM: &str = "macOS system processes";
+
+/// How battery draw grows with CPU use on this Mac: `base` watts when idle
+/// (screen, radios, the rest of the system) plus `per_core` for each busy core.
+#[derive(Clone, Copy, Debug)]
+pub struct PowerModel {
+    pub base: f64,
+    pub per_core: f64,
+    /// Fitted from this Mac's own samples (false: a safe default).
+    pub fitted: bool,
+}
+
+fn cores_of(x: &Sample, ncpu: f64) -> f64 {
+    x.cpu as f64 / 100.0 * ncpu
+}
+
+/// Unplugged samples with a real draw: (busy cores, watts out of the battery).
+fn draws(samples: &[Sample], ncpu: f64) -> Vec<(f64, f64)> {
+    samples
+        .iter()
+        .filter(|x| !x.on_ac && x.battery.is_some() && x.watts < -0.1 && x.secs <= crate::record::MAX_GAP)
+        .map(|x| (cores_of(x, ncpu), -x.watts))
+        .collect()
+}
+
+/// Least squares over every unplugged minute; falls back to the 10th
+/// percentile as idle and 1.5 W a core if the fit makes no sense.
+pub fn power_model(samples: &[Sample], ncpu: f64) -> PowerModel {
+    let d = draws(samples, ncpu);
+    let mut ws: Vec<f32> = d.iter().map(|p| p.1 as f32).collect();
+    let low = if ws.is_empty() { 3.0 } else { pct(&mut ws, 0.1) as f64 };
+    let mid = if ws.is_empty() { 6.0 } else { pct(&mut ws, 0.5) as f64 };
+    if d.len() >= 60 {
+        let n = d.len() as f64;
+        let mx = d.iter().map(|p| p.0).sum::<f64>() / n;
+        let my = d.iter().map(|p| p.1).sum::<f64>() / n;
+        let sxx: f64 = d.iter().map(|p| (p.0 - mx).powi(2)).sum();
+        let sxy: f64 = d.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+        if sxx / n > 0.05 {
+            let k = sxy / sxx;
+            let b = my - k * mx;
+            if (0.3..=10.0).contains(&k) && b >= 1.0 && b <= mid {
+                return PowerModel { base: b, per_core: k, fitted: true };
+            }
+        }
+    }
+    PowerModel { base: low.max(1.0), per_core: 1.5, fitted: false }
+}
+
+pub struct EnergyShare {
+    pub app: String,
+    pub wh: f64,
+    /// Part of all battery energy used in the range, 0..1.
+    pub share: f64,
+    /// Battery percent points this stands for.
+    pub battery_pct: f64,
+}
+
+pub struct BatteryBlame {
+    pub model: PowerModel,
+    /// Seconds awake on battery.
+    pub awake_secs: i64,
+    pub avg_w: f64,
+    /// Battery percent used awake and asleep (drops across a sleep gap).
+    pub used_awake: u32,
+    pub used_asleep: u32,
+    pub apps: Vec<EnergyShare>,
+}
+
+/// Who used the battery in [from, to): each unplugged minute's draw is split
+/// into the idle base and the rest, which goes to apps by their CPU share
+/// that minute. Battery used while asleep is its own line.
+pub fn battery_blame(samples: &[Sample], from: i64, to: i64, model: PowerModel, ncpu: f64) -> Option<BatteryBlame> {
+    let s: Vec<&Sample> = samples.iter().filter(|x| x.time >= from && x.time < to).collect();
+    let mut wh: HashMap<String, f64> = HashMap::new();
+    let (mut awake, mut joules, mut used_awake, mut used_asleep) = (0i64, 0.0, 0u32, 0u32);
+    for (i, x) in s.iter().enumerate() {
+        if x.on_ac || x.battery.is_none() {
+            continue;
+        }
+        if let Some(p) = i.checked_sub(1).map(|j| s[j]).filter(|p| !p.on_ac) {
+            let drop = p.battery.unwrap_or(0).saturating_sub(x.battery.unwrap_or(0));
+            if x.time - p.time > crate::record::MAX_GAP {
+                used_asleep += drop;
+            } else {
+                used_awake += drop;
+            }
+        }
+        if x.watts >= -0.1 || x.secs > crate::record::MAX_GAP {
+            continue;
+        }
+        let hrs = x.secs as f64 / 3600.0;
+        let w = -x.watts;
+        awake += x.secs;
+        joules += w * hrs;
+        let base = model.base.min(w);
+        *wh.entry(IDLE.to_string()).or_default() += base * hrs;
+        let active = (w - base) * hrs;
+        let total = cores_of(x, ncpu);
+        let listed: f64 = x.apps_cpu.iter().map(|(_, c)| *c as f64).sum();
+        let other = (total - listed).max(0.0);
+        let den = listed + other;
+        if den <= 0.0 {
+            *wh.entry(SYSTEM.to_string()).or_default() += active;
+            continue;
+        }
+        for (a, c) in &x.apps_cpu {
+            *wh.entry(alias(a).to_string()).or_default() += active * *c as f64 / den;
+        }
+        if other > 0.0 {
+            *wh.entry(SYSTEM.to_string()).or_default() += active * other / den;
+        }
+    }
+    if awake < 15 * 60 {
+        return None;
+    }
+    let mut apps: Vec<EnergyShare> = wh
+        .into_iter()
+        .map(|(app, e)| EnergyShare { share: e / joules, battery_pct: e / joules * used_awake as f64, app, wh: e })
+        .collect();
+    if used_asleep > 0 {
+        apps.push(EnergyShare { app: ASLEEP.to_string(), wh: 0.0, share: 0.0, battery_pct: used_asleep as f64 });
+    }
+    apps.sort_by(|a, b| b.battery_pct.total_cmp(&a.battery_pct).then(b.wh.total_cmp(&a.wh)));
+    Some(BatteryBlame { model, awake_secs: awake, avg_w: joules / (awake as f64 / 3600.0), used_awake, used_asleep, apps })
+}
+
+/// Average extra watts each app's CPU use costs, plugged in or not: the heat
+/// it makes. (app, average watts, highest one-minute watts)
+pub fn heat_blame(samples: &[Sample], from: i64, to: i64, model: PowerModel) -> Vec<(String, f64, f64)> {
+    let s: Vec<&Sample> = samples.iter().filter(|x| x.time >= from && x.time < to).collect();
+    let secs: i64 = s.iter().map(|x| x.secs).sum();
+    let mut sum: HashMap<&str, (f64, f64)> = HashMap::new();
+    for x in &s {
+        for (a, c) in &x.apps_cpu {
+            let e = sum.entry(alias(a)).or_default();
+            e.0 += *c as f64 * x.secs as f64;
+            e.1 = e.1.max(*c as f64);
+        }
+    }
+    let mut v: Vec<(String, f64, f64)> = sum
+        .into_iter()
+        .map(|(a, (cs, peak))| (a.to_string(), cs / secs.max(1) as f64 * model.per_core, peak * model.per_core))
+        .collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v
+}
+
+pub struct MemShare {
+    pub app: String,
+    /// Typical (median) and highest footprint.
+    pub typical: u64,
+    pub peak: u64,
+    /// Average footprint while memory pressure was high, and its part of
+    /// the memory in use then (0..1). Zero when pressure was never high.
+    pub when_tight: u64,
+    pub tight_share: f64,
+}
+
+pub struct MemBlame {
+    #[allow(dead_code)]
+    pub samples: usize,
+    pub mem_total: u64,
+    /// Seconds with high memory pressure.
+    pub tight_secs: i64,
+    pub swap_max: u64,
+    /// Older samples only: memory per app was resident size, too low for VMs.
+    pub old_measure: bool,
+    pub apps: Vec<MemShare>,
+}
+
+/// Who holds the memory in [from, to), and who held it while memory was tight.
+pub fn memory_blame(samples: &[Sample], from: i64, to: i64) -> Option<MemBlame> {
+    let all: Vec<&Sample> = samples.iter().filter(|x| x.time >= from && x.time < to && x.mem_total > 0).collect();
+    // Footprint samples when there are any: the older measure is not comparable.
+    let new: Vec<&Sample> = all.iter().copied().filter(|x| x.mem_footprint).collect();
+    let old_measure = new.is_empty();
+    let s = if old_measure { all } else { new };
+    if s.is_empty() {
+        return None;
+    }
+    let tight: Vec<&&Sample> = s.iter().filter(|x| x.pressure >= 2).collect();
+    let tight_used = tight.iter().map(|x| x.mem_used as f64).sum::<f64>() / tight.len().max(1) as f64;
+    let mut vals: HashMap<&str, Vec<f32>> = HashMap::new();
+    let mut tight_sum: HashMap<&str, f64> = HashMap::new();
+    for x in &s {
+        for (a, b) in &x.apps_mem {
+            vals.entry(alias(a)).or_default().push(*b as f32);
+            if x.pressure >= 2 {
+                *tight_sum.entry(alias(a)).or_default() += *b as f64;
+            }
+        }
+    }
+    let mut apps: Vec<MemShare> = vals
+        .into_iter()
+        .map(|(a, mut v)| {
+            // An app missing from a sample was too small to be listed: count it as 0.
+            v.resize(s.len(), 0.0);
+            let when_tight = tight_sum.get(a).map_or(0.0, |t| t / tight.len().max(1) as f64);
+            MemShare {
+                app: a.to_string(),
+                typical: pct(&mut v, 0.5) as u64,
+                peak: v.iter().cloned().fold(0.0, f32::max) as u64,
+                when_tight: when_tight as u64,
+                tight_share: if tight_used > 0.0 { when_tight / tight_used } else { 0.0 },
+            }
+        })
+        .collect();
+    apps.sort_by(|a, b| b.when_tight.cmp(&a.when_tight).then(b.typical.cmp(&a.typical)));
+    Some(MemBlame {
+        samples: s.len(),
+        mem_total: s[0].mem_total,
+        tight_secs: tight.iter().map(|x| x.secs.min(crate::record::MAX_GAP)).sum(),
+        swap_max: s.iter().map(|x| x.swap).max().unwrap_or(0),
+        old_measure,
+        apps,
+    })
+}
+
+/// What to do about an app that costs a lot of battery or memory.
+pub fn tip(app: &str, memory: bool) -> Option<&'static str> {
+    Some(match (app, memory) {
+        (crate::monitor::DOCKER_VM, true) => "Docker's VM keeps memory up to its limit even when idle. Lower it in Docker Desktop > Settings > Resources, or stop idle containers so Resource Saver can pause the VM.",
+        (crate::monitor::DOCKER_VM, false) => "Docker's VM uses CPU while containers build or run. Stop containers you are not using; fewer CPUs in Docker Desktop > Settings > Resources means less heat but slower builds.",
+        ("Google Chrome", true) => "Turn on Memory Saver in chrome://settings/performance, close tabs you are not using, and remove unused extensions: each one is its own process.",
+        ("Google Chrome", false) => "Turn on Energy Saver in chrome://settings/performance and close busy tabs (video, live dashboards). Safari usually uses less power on a Mac.",
+        (IDLE, false) => "Screen and radios: lower the brightness, and set the display to sleep after a few minutes on battery (System Settings > Lock Screen).",
+        (SYSTEM, false) => "Screen drawing, background daemons and the kernel. When memory is tight the kernel also spends CPU compressing and swapping it, so freeing memory lowers this too.",
+        (ASLEEP, false) => "Battery used while asleep: Power Nap and network wake-ups. Turning off Power Nap on battery lowers it.",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,5 +524,60 @@ mod tests {
         // Growing free space: no fill date.
         let up: Vec<Sample> = (0..=24).map(|h| sample(h * 3600, 10.0, &[], 50.0 + h as f64)).collect();
         assert_eq!(forecast(&up, 24 * 3600).unwrap().days_net, None);
+    }
+    #[test]
+    fn blame_splits_battery_by_cpu() {
+        // 2 cores of Docker on half the minutes; draw = 4 W + 2 W a busy core.
+        let s: Vec<Sample> = (0..240)
+            .map(|i| {
+                let busy = i % 2 == 0;
+                let cores = if busy { 2.0 } else { 0.0 };
+                Sample {
+                    time: i * 60,
+                    secs: 60,
+                    cpu: (cores / 8.0 * 100.0) as f32,
+                    battery: Some(100 - (i / 10) as u32),
+                    watts: -(4.0 + 2.0 * cores as f64),
+                    on_ac: false,
+                    apps_cpu: if busy { vec![("Docker VM".into(), 2.0)] } else { vec![] },
+                    ..Sample::default()
+                }
+            })
+            .collect();
+        let m = power_model(&s, 8.0);
+        assert!(m.fitted && (m.base - 4.0).abs() < 0.01 && (m.per_core - 2.0).abs() < 0.01, "{m:?}");
+        let b = battery_blame(&s, 0, 240 * 60, m, 8.0).unwrap();
+        // Energy: idle 4 W all the time, Docker 4 W half the time: 4 vs 2.
+        let share = |a: &str| b.apps.iter().find(|x| x.app == a).map_or(0.0, |x| x.share);
+        assert!((share(IDLE) - 2.0 / 3.0).abs() < 0.01, "{}", share(IDLE));
+        assert!((share("Docker VM") - 1.0 / 3.0).abs() < 0.01);
+        assert_eq!((b.used_awake, b.used_asleep), (23, 0));
+    }
+
+    #[test]
+    fn memory_blame_prefers_footprint_and_tight_times() {
+        let mk = |t: i64, fp: bool, pressure: i32, apps: &[(&str, u64)]| Sample {
+            time: t,
+            secs: 60,
+            mem_total: 16 << 30,
+            mem_used: 14 << 30,
+            pressure,
+            mem_footprint: fp,
+            apps_mem: apps.iter().map(|(a, b)| (a.to_string(), *b << 30)).collect(),
+            ..Sample::default()
+        };
+        let s = vec![
+            mk(0, false, 1, &[("Docker VM", 0)]),
+            mk(60, true, 1, &[("Google Chrome", 5)]),
+            mk(120, true, 2, &[("Docker VM", 8), ("Google Chrome", 4)]),
+            mk(180, true, 2, &[("Docker VM", 8), ("Google Chrome", 3)]),
+        ];
+        let m = memory_blame(&s, 0, 240).unwrap();
+        assert!(!m.old_measure);
+        assert_eq!(m.samples, 3);
+        assert_eq!(m.apps[0].app, "Docker VM");
+        assert_eq!(m.apps[0].when_tight, 8 << 30);
+        assert!((m.apps[0].tight_share - 8.0 / 14.0).abs() < 0.01);
+        assert_eq!(m.tight_secs, 120);
     }
 }

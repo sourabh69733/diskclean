@@ -1,6 +1,7 @@
 mod ai;
 #[cfg(feature = "gui")]
 mod bar;
+mod blame;
 mod brain;
 mod clean;
 mod cli;
@@ -67,6 +68,8 @@ USAGE
                               busiest apps in its menu. --install also starts it at login,
                               --uninstall removes it.
   diskclean alerts [on|off|test]   List recent alerts, or turn them on/off.
+  diskclean blame             Which apps used the battery, made heat and filled
+                              memory. --days N (default 3) or --hours N.
 
   diskclean ask QUESTION      Ask Claude or Codex about this Mac, e.g. why is it hot?
       --with claude|codex     which AI (default: `ai use`, else Claude, else Codex)
@@ -129,6 +132,7 @@ fn main() -> ExitCode {
         "past" | "p" => past::run(rest),
         "alerts" => record::alerts(rest),
         "mcp" => mcp::run(rest),
+        "blame" => blame::run(rest),
         "ai" => ai::run(rest),
         "ask" => ai::ask_cmd(rest),
         #[cfg(feature = "gui")]
