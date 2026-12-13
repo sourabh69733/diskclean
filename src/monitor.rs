@@ -888,10 +888,15 @@ fn load_spot_cache() -> Option<(i64, Vec<SpotSize>)> {
     Some((t, spots))
 }
 
-/// Asks for a new folder measurement when there is none or it is over 30 minutes old.
+/// Asks for a new folder measurement when there is none, or the last one is
+/// over 6 hours old (a day on battery). Measuring takes a core or two for a
+/// minute or more, and background recording already refreshes it every 6
+/// hours plugged in; "Measure again" in the Disk view forces it.
 pub fn want_spots(m: &Monitor) {
     let s = m.slow.lock().unwrap();
-    if !s.spots_scanning && s.spots_at.is_none_or(|t| sys::now() - t > 1800) {
+    let on_battery = s.battery.as_ref().is_some_and(|b| !b.on_ac);
+    let max_age = if on_battery { 24 * 3600 } else { 6 * 3600 };
+    if !s.spots_scanning && s.spots_at.is_none_or(|t| sys::now() - t > max_age) {
         m.wants.rescan.store(true, Relaxed);
     }
 }
