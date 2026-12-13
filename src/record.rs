@@ -414,6 +414,28 @@ fn rules(recent: &[Sample]) -> Vec<(String, i64, String)> {
             out.push(("drain".into(), 2 * 3600, format!("Heavy battery drain: {w:.0} W for 5 minutes. Check diskclean > Power.")));
         }
     }
+    // Docker's VM holding lots of memory for 2 hours while idle, with memory tight.
+    let two_h: Vec<&Sample> = recent.iter().filter(|x| x.time > last.time - 2 * 3600 && x.mem_footprint).collect();
+    if two_h.len() >= 90 {
+        let vm = |x: &Sample, mem: bool| -> f64 {
+            if mem {
+                x.apps_mem.iter().filter(|(a, _)| a == monitor::DOCKER_VM).map(|(_, b)| *b as f64).sum()
+            } else {
+                x.apps_cpu.iter().filter(|(a, _)| a == monitor::DOCKER_VM).map(|(_, c)| *c as f64).sum()
+            }
+        };
+        let n = two_h.len() as f64;
+        let mem = two_h.iter().map(|x| vm(x, true)).sum::<f64>() / n;
+        let cores = two_h.iter().map(|x| vm(x, false)).sum::<f64>() / n;
+        let tight = two_h.iter().filter(|x| x.pressure >= 2).count() as f64 / n;
+        if mem >= 4.0 * (1u64 << 30) as f64 && cores < 0.1 && tight >= 0.5 {
+            out.push((
+                "docker-idle".into(),
+                24 * 3600,
+                format!("Docker's VM has held {:.1} GB for 2 hours while idle, and memory is tight. Open diskclean > Docker to free it.", mem / (1u64 << 30) as f64),
+            ));
+        }
+    }
     if let Some(s) = run(10) {
         // An app that used 2+ cores in each of the last 10 minutes.
         for (app, _) in &s[s.len() - 1].apps_cpu {
@@ -790,5 +812,24 @@ mod tests {
         }))
         .collect();
         assert_eq!(keys(&v), vec!["drain"]);
+    }
+    #[test]
+    fn docker_idle_memory_alert() {
+        let mk = |pressure: i32, cores: f32| -> Vec<Sample> {
+            (0..120)
+                .map(|i| {
+                    s(i * 60, |x| {
+                        x.mem_footprint = true;
+                        x.pressure = pressure;
+                        x.apps_mem = vec![(monitor::DOCKER_VM.into(), 8 << 30)];
+                        x.apps_cpu = vec![(monitor::DOCKER_VM.into(), cores)];
+                    })
+                })
+                .collect()
+        };
+        let has = |v: &[Sample]| rules(v).iter().any(|r| r.0 == "docker-idle");
+        assert!(has(&mk(2, 0.02)));
+        assert!(!has(&mk(1, 0.02)), "memory not tight");
+        assert!(!has(&mk(2, 1.5)), "Docker busy");
     }
 }
