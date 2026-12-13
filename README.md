@@ -108,6 +108,29 @@ alerts and starting at login. No window, no Dock icon; about 1% of one core.
 - **Docker > Images**: every image with size, age and whether a container uses
   it, with a Delete button (`docker rmi`, asks first) for unused ones.
 
+## Battery, heat and memory blame
+
+```bash
+diskclean blame             # last 3 days
+diskclean blame --hours 6
+```
+
+- **Battery:** percent of battery per app. diskclean fits this Mac's own
+  draw from its history (for example 4.8 W idle + 1.8 W per busy core); each
+  unplugged minute, the idle part goes to "Screen, Wi-Fi and idle system" and
+  the rest to apps by their CPU share. CPU it cannot pin on an app (screen
+  drawing, kernel, memory compression) is "macOS system processes". Battery
+  used while asleep is its own line. It is an estimate: GPU, screen and radio
+  use per app are not visible.
+- **Heat:** extra watts each app's CPU use costs, plugged in or not.
+- **Memory:** each app's real footprint (as Activity Monitor shows it,
+  including compressed and swapped pages and a VM's whole guest), typical and
+  peak, and what it held while memory pressure was high.
+- Tips for the top items (Docker VM limits, Chrome Memory Saver, display sleep).
+
+The app shows the same in History (⌘2), and Claude or Codex can use it
+through the `blame` tool.
+
 ## Ask AI (Claude or Codex)
 
 diskclean can answer questions about this Mac through Claude or Codex, using
@@ -147,6 +170,7 @@ How it works: `diskclean mcp` is an MCP server with these tools.
 |---|---|
 | `status_now` | CPU, memory, battery, disk, busiest apps with their normal level, warnings |
 | `history` | any time range: heat, battery drain, disk change, busiest hours, alerts |
+| `blame` | battery % per app, extra watts per app, memory per app while tight |
 | `unusual` | what is far above this Mac's own normal (last 7 days) |
 | `disk_forecast` | use per day, days until 10 GB left, folders that grew |
 | `clean_plan` | what can be cleaned, safe or review |

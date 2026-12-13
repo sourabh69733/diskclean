@@ -9,7 +9,7 @@ pub use keys::global_key;
 use crate::fmt::{dur, gb, rate, size};
 use crate::view::{self, Heat, Row as _, Sort};
 use crate::monitor::{self, App, Level, Monitor, Proc, Slow};
-use crate::sys;
+use crate::{brain, sys};
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 use egui_plot::{Line, Plot, PlotPoints};
@@ -424,7 +424,12 @@ impl eframe::App for Gui {
             .show(ui, |ui| {
                 let slow_arc = Arc::clone(&self.mon.slow);
                 let slow = slow_arc.lock().unwrap();
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.view {
+                let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                // Test hook: DISKCLEAN_SHOT_SCROLL=px screenshots further down.
+                if let Some(px) = self.shot.as_ref().and(std::env::var("DISKCLEAN_SHOT_SCROLL").ok()).and_then(|v| v.parse().ok()) {
+                    area = area.vertical_scroll_offset(px);
+                }
+                area.show(ui, |ui| match self.view {
                     View::Overview => self.overview(ui, &slow),
                     View::History => self.history(ui),
                     View::Apps => self.apps(ui),
@@ -770,7 +775,78 @@ impl Gui {
         });
         ui.add_space(10.0);
 
-        ui.columns(3, |c| {
+        let rep = crate::blame::report(samples, from, now + 1);
+        ui.columns(2, |c| {
+            card(&mut c[0], "WHAT USED THE BATTERY (estimate)", |ui| {
+                let Some(b) = &rep.battery else {
+                    muted(ui, "Less than 15 minutes awake on battery in this range.");
+                    return;
+                };
+                muted(ui, format!(
+                    "{}% used · {:.1} W avg · model: {:.1} W idle + {:.1} W per busy core",
+                    b.used_awake + b.used_asleep,
+                    b.avg_w,
+                    b.model.base,
+                    b.model.per_core
+                ));
+                ui.add_space(4.0);
+                let max = b.apps.first().map_or(1.0, |e| e.battery_pct).max(1.0);
+                for e in b.apps.iter().filter(|e| e.battery_pct >= 0.5).take(8) {
+                    let row = ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(&e.app).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{:.0}%", e.battery_pct)).strong());
+                        });
+                    });
+                    if let Some(t) = brain::tip(&e.app, false) {
+                        row.response.on_hover_text(t);
+                    }
+                    meter(ui, e.battery_pct / max, YELLOW, 4.0);
+                }
+                if let Some((a, t)) = b.apps.iter().filter(|e| e.battery_pct >= 5.0).find_map(|e| brain::tip(&e.app, false).filter(|_| e.app != brain::IDLE).map(|t| (&e.app, t))) {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{a}: {t}")).color(MUTED).size(12.0));
+                }
+            });
+            card(&mut c[1], "WHAT FILLS THE MEMORY", |ui| {
+                let Some(m) = &rep.memory else {
+                    muted(ui, "No samples in this range.");
+                    return;
+                };
+                let tight = m.tight_secs > 0;
+                muted(ui, format!(
+                    "{} RAM · pressure high {} · swap up to {}{}",
+                    gb(m.mem_total),
+                    span(m.tight_secs),
+                    gb(m.swap_max),
+                    if tight { " · bars: memory held while it was tight" } else { "" }
+                ));
+                if m.old_measure {
+                    ui.label(RichText::new("Recorded before 0.8 with resident size, too low for VMs like Docker. New samples use the real footprint.").color(YELLOW).size(12.0));
+                }
+                ui.add_space(4.0);
+                for a in m.apps.iter().filter(|a| a.peak >= 200 << 20).take(8) {
+                    let row = ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(&a.app).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            muted(ui, format!("peak {}", gb(a.peak)));
+                            ui.label(RichText::new(gb(if tight { a.when_tight } else { a.typical })).strong());
+                        });
+                    });
+                    if let Some(t) = brain::tip(&a.app, true) {
+                        row.response.on_hover_text(t);
+                    }
+                    let v = if tight { a.when_tight } else { a.typical };
+                    meter(ui, v as f64 / m.mem_total.max(1) as f64, PURPLE, 4.0);
+                }
+                if let Some((n, t)) = m.apps.iter().take(3).find_map(|a| brain::tip(&a.app, true).map(|t| (&a.app, t))) {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{n}: {t}")).color(MUTED).size(12.0));
+                }
+            });
+        });
+        ui.add_space(10.0);
+        ui.columns(2, |c| {
             let list = |ui: &mut Ui, v: &[(String, f64)], color: Color32| {
                 if v.is_empty() {
                     muted(ui, "nothing yet");
@@ -787,8 +863,7 @@ impl Gui {
                 }
             };
             card(&mut c[0], "MOST CPU TIME (heat)", |ui| list(ui, &sum.top_cpu, ACCENT));
-            card(&mut c[1], "CPU TIME ON BATTERY (drain)", |ui| list(ui, &sum.top_cpu_battery, YELLOW));
-            card(&mut c[2], "ALERTS", |ui| {
+            card(&mut c[1], "ALERTS", |ui| {
                 if sum.alerts.is_empty() {
                     muted(ui, "none in this range");
                 }

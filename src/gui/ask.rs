@@ -6,7 +6,7 @@ use crate::ai;
 
 const EXAMPLES: &[&str] = &[
     "Why is my laptop hot?",
-    "What drained my battery today?",
+    "What drained my battery and filled my memory?",
     "When will my disk be full?",
     "What can I clean safely? Free space if it helps.",
     "Is anything unusual right now?",
