@@ -71,6 +71,9 @@ struct Gui {
     confirm: Option<(String, Vec<u32>)>,
     /// Title, `diskclean` arguments and explanation of a clean waiting for a yes.
     confirm_clean: Option<(String, Vec<String>, String)>,
+    /// Docker guard state, gathered off the UI thread while the Docker view is open.
+    guard: Arc<Mutex<Option<(Instant, crate::guard::State)>>>,
+    guard_busy: Arc<AtomicBool>,
     job: Option<Job>,
     last: Instant,
     paused: bool,
@@ -142,6 +145,8 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 filter: String::new(),
                 confirm: None,
                 confirm_clean: None,
+                guard: Arc::new(Mutex::new(None)),
+                guard_busy: Arc::new(AtomicBool::new(false)),
                 job: None,
                 last: Instant::now(),
                 paused: false,
@@ -1260,6 +1265,7 @@ impl Gui {
             card(ui, "", |ui| muted(ui, "Docker is not running."));
             return;
         }
+        self.guard_card(ui);
         let vm = self.mon.snap.apps.iter().find(|a| a.name == monitor::DOCKER_VM).cloned();
         ui.columns(2, |c| {
             card(&mut c[0], "VM ON THIS MAC NOW", |ui| {
@@ -1321,6 +1327,52 @@ impl Gui {
         });
         ui.add_space(10.0);
         self.docker_images(ui);
+    }
+
+    /// Docker guard findings with a button for each fix. Refreshed every
+    /// minute, and right after a fix runs.
+    fn guard_card(&mut self, ui: &mut Ui) {
+        use crate::guard;
+        let job_running = self.job.as_ref().is_some_and(|j| !j.done.load(Relaxed));
+        let stale = self.guard.lock().unwrap().as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(60));
+        if stale && !job_running && !self.guard_busy.swap(true, Relaxed) {
+            let (g, b) = (Arc::clone(&self.guard), Arc::clone(&self.guard_busy));
+            std::thread::spawn(move || {
+                let s = guard::gather();
+                *g.lock().unwrap() = Some((Instant::now(), s));
+                b.store(false, Relaxed);
+            });
+        }
+        let Some(state) = self.guard.lock().unwrap().as_ref().map(|(_, s)| s.clone()) else {
+            return;
+        };
+        let found = guard::findings(&state);
+        let mut pick = None;
+        card(ui, "DOCKER GUARD", |ui| {
+            if found.is_empty() {
+                ui.label(RichText::new("Nothing to fix: Docker is not holding much more than it uses.").color(GREEN));
+                if state.busy() {
+                    muted(ui, "Docker is busy right now; the guard leaves running work alone.");
+                }
+            }
+            for f in &found {
+                ui.label(RichText::new(&f.text).color(TEXT));
+                if let Some(a) = &f.action {
+                    if ui.add_enabled(!job_running, egui::Button::new(a.label())).clicked() {
+                        pick = Some(a.clone());
+                    }
+                }
+                ui.add_space(6.0);
+            }
+            muted(ui, "Every fix asks first and refuses while Docker is busy, so running builds and tests are left alone.");
+        });
+        ui.add_space(10.0);
+        if let Some(a) = pick {
+            let mut args = a.args();
+            args.push("--yes".into());
+            self.confirm_clean = Some((format!("{}?", a.label()), args, a.explain()));
+            *self.guard.lock().unwrap() = None;
+        }
     }
 
     // ------------------------------------------------------------ disk
@@ -1522,7 +1574,8 @@ impl Gui {
                 ui.label(&text);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Clean").color(Color32::BLACK)).fill(ACCENT)).clicked() {
+                    let go = if args.first().is_some_and(|a| a == "docker-guard") { "Do it" } else { "Clean" };
+                    if ui.add(egui::Button::new(RichText::new(go).color(Color32::BLACK)).fill(ACCENT)).clicked() {
                         self.confirm_clean = None;
                         let a: Vec<&str> = args.iter().map(String::as_str).collect();
                         self.start_job(title.trim_end_matches('?'), &a);

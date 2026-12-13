@@ -131,6 +131,31 @@ diskclean blame --hours 6
 The app shows the same in History (⌘2), and Claude or Codex can use it
 through the `blame` tool.
 
+## Docker guard
+
+Docker's VM keeps the memory it has touched, up to its limit, even when its
+containers are idle; macOS rarely gets it back. The guard spots that:
+
+```bash
+diskclean docker-guard                    # findings, changes nothing
+diskclean docker-guard stop               # stop idle containers
+diskclean docker-guard limit --memory 4 --cpus 6   # restart Docker smaller
+diskclean docker-guard quit               # quit Docker Desktop
+```
+
+- Idle containers keep Resource Saver from pausing the VM; stopping them lets
+  it pause and frees the memory (`docker start NAME` brings one back).
+- Limits are flagged when they are half the RAM or more while memory is
+  tight, or all cores while Docker keeps heating the Mac.
+- `limit` quits Docker, edits its settings (a backup is kept next to them),
+  and starts it again.
+- Every fix asks first and refuses while Docker is busy (a container above
+  5% CPU, or the VM above 0.3 cores over the last 15 minutes); `--force`
+  overrides.
+- The app shows it at the top of Docker (⌘7) with a button per fix, and an
+  alert fires when the VM holds 4+ GB for 2 hours while idle and memory is
+  tight.
+
 ## Ask AI (Claude or Codex)
 
 diskclean can answer questions about this Mac through Claude or Codex, using
