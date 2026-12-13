@@ -216,6 +216,7 @@ fn step_text(tool: &str) -> &'static str {
         "status_now" => "looking at the Mac now",
         "history" => "reading the history",
         "unusual" => "comparing with what is normal",
+        "blame" => "working out what used the battery and memory",
         "disk_forecast" => "checking the disk forecast",
         "clean_plan" => "listing what can be cleaned",
         "process_info" => "looking up processes",

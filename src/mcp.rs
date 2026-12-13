@@ -38,6 +38,7 @@ fn tools() -> Value {
     json!([
         {"name": "status_now", "description": "Live state of this Mac right now: CPU, memory and swap, battery, disk free, the busiest apps with their normal CPU, Docker, and warnings. Takes about 2 seconds.", "inputSchema": none},
         {"name": "history", "description": "What happened over a time range, from the recorder (one sample a minute): average and peak CPU, memory, battery used, disk free change, network, the apps that used most CPU (heat) and most CPU on battery (drain) compared with their normal, the busiest hours, and alerts. Use for questions like 'why was it hot at 3pm' or 'what drained the battery today'.", "inputSchema": range("24 hours ago")},
+        {"name": "blame", "description": "Who used the battery, made the heat and filled the memory over a time range: battery percent per app (an estimate from this Mac's own watts-per-core fit; includes screen/idle, macOS system processes and sleep), extra watts per app, and memory footprint per app including while memory pressure was high. Use for 'why does my battery drain', 'why is it hot', 'what eats my RAM'. Default: last 3 days.", "inputSchema": range("3 days ago")},
         {"name": "unusual", "description": "What is out of line with this Mac's own normal over the 7 days before: apps using far more CPU than usual or new heavy apps, total CPU, swap, battery drain.", "inputSchema": range("15 minutes ago")},
         {"name": "disk_forecast", "description": "Disk free now, change over a day and a week, how fast space is used (with and without cleanups), days until only 10 GB is left, and which watched folders grew or shrank in the last day and week.", "inputSchema": none},
         {"name": "clean_plan", "description": "What can be cleaned now: id, size, 'safe' (comes back by itself, e.g. caches) or 'review' (loses something the user may want), blocked items and notes. Pass ids to clean_preview.", "inputSchema": none},
@@ -195,6 +196,44 @@ fn history(args: &Value) -> Result<Value, String> {
         "busiest_hours": busiest,
         "unusual": found.iter().map(|f| f.text.clone()).collect::<Vec<_>>(),
         "alerts": s.alerts.iter().map(|a| json!({"time": stamp(a.time), "text": a.text})).collect::<Vec<_>>(),
+    }))
+}
+
+fn blame(args: &Value) -> Result<Value, String> {
+    let (from, to) = range(args, 3 * 86400)?;
+    let samples = record::load_samples();
+    let r = crate::blame::report(&samples, from, to);
+    let m = r.model;
+    let battery = r.battery.as_ref().map(|b| {
+        json!({
+            "used_percent": b.used_awake + b.used_asleep,
+            "used_asleep_percent": b.used_asleep,
+            "awake_on_battery": crate::past::span(b.awake_secs),
+            "avg_watts": r2(b.avg_w as f32),
+            "by_app": b.apps.iter().filter(|e| e.battery_pct >= 0.5).take(12).map(|e| json!({
+                "what": e.app, "battery_percent": r2(e.battery_pct as f32), "share_of_awake_energy": r2(e.share as f32),
+                "tip": brain::tip(&e.app, false)})).collect::<Vec<_>>(),
+        })
+    });
+    let memory = r.memory.as_ref().map(|mb| {
+        json!({
+            "ram": size(mb.mem_total),
+            "high_pressure_for": crate::past::span(mb.tight_secs),
+            "max_swap": size(mb.swap_max),
+            "old_measure_note": mb.old_measure.then_some("Samples before 0.8 recorded resident size, far too low for VMs such as Docker; treat VM numbers as unknown."),
+            "by_app": mb.apps.iter().filter(|a| a.peak >= 200 << 20).take(12).map(|a| json!({
+                "app": a.app, "typical": size(a.typical), "peak": size(a.peak),
+                "when_memory_tight": (mb.tight_secs > 0).then(|| size(a.when_tight)),
+                "share_of_used_when_tight": (mb.tight_secs > 0).then(|| r2(a.tight_share as f32)),
+                "tip": brain::tip(&a.app, true)})).collect::<Vec<_>>(),
+        })
+    });
+    Ok(json!({
+        "from": stamp(from), "to": stamp(to),
+        "power_model": {"idle_watts": r2(m.base as f32), "watts_per_busy_core": r2(m.per_core as f32), "fitted_to_this_mac": m.fitted},
+        "battery": battery.unwrap_or_else(|| json!("less than 15 minutes awake on battery in this range")),
+        "heat": r.heat.iter().filter(|h| h.1 >= 0.1).take(8).map(|(a, avg, peak)| json!({"app": a, "avg_extra_watts": r2(*avg as f32), "max_watts": r2(*peak as f32)})).collect::<Vec<_>>(),
+        "memory": memory,
     }))
 }
 
@@ -421,6 +460,7 @@ pub fn call(name: &str, args: &Value, client: &str) -> Result<Value, String> {
         "status_now" => status_now(),
         "history" => history(args),
         "unusual" => unusual(args),
+        "blame" => blame(args),
         "disk_forecast" => disk_forecast(),
         "clean_plan" => clean_plan(),
         "process_info" => process_info(args),
@@ -514,7 +554,7 @@ mod tests {
         assert!(handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), &mut client).is_none());
         let l = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), &mut client).unwrap();
         let names: Vec<&str> = l["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
         for t in l["result"]["tools"].as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 40);
