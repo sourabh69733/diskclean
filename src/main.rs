@@ -9,6 +9,7 @@ mod docker;
 mod fmt;
 #[cfg(feature = "gui")]
 mod gui;
+mod guard;
 mod history;
 mod mcp;
 mod monitor;
@@ -68,6 +69,12 @@ USAGE
                               busiest apps in its menu. --install also starts it at login,
                               --uninstall removes it.
   diskclean alerts [on|off|test]   List recent alerts, or turn them on/off.
+  diskclean docker-guard      Is Docker holding memory or CPU it does not need?
+      stop [NAME…]            stop idle containers (default: all idle ones)
+      limit --memory GB --cpus N   restart Docker with smaller limits
+      quit                    quit Docker Desktop
+                              Each asks first and refuses while Docker is busy
+                              (--force overrides, --yes skips the question).
   diskclean blame             Which apps used the battery, made heat and filled
                               memory. --days N (default 3) or --hours N.
 
@@ -133,6 +140,7 @@ fn main() -> ExitCode {
         "alerts" => record::alerts(rest),
         "mcp" => mcp::run(rest),
         "blame" => blame::run(rest),
+        "docker-guard" | "guard" => guard::run(rest),
         "ai" => ai::run(rest),
         "ask" => ai::ask_cmd(rest),
         #[cfg(feature = "gui")]
