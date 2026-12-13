@@ -43,7 +43,7 @@ fn tools() -> Value {
         {"name": "disk_forecast", "description": "Disk free now, change over a day and a week, how fast space is used (with and without cleanups), days until only 10 GB is left, and which watched folders grew or shrank in the last day and week.", "inputSchema": none},
         {"name": "clean_plan", "description": "What can be cleaned now: id, size, 'safe' (comes back by itself, e.g. caches) or 'review' (loses something the user may want), blocked items and notes. Pass ids to clean_preview.", "inputSchema": none},
         {"name": "process_info", "description": "Find running processes by name, app name or pid: which app they belong to, CPU, memory, how long they have run, parent process and path.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Process or app name (part of it is fine), or a pid."}}, "required": ["query"], "additionalProperties": false}},
-        {"name": "docker", "description": "Docker details: whether it runs, VM CPUs and memory and its current use, running containers with CPU and memory, and disk used by images, containers, volumes and build cache with what can be reclaimed.", "inputSchema": none},
+        {"name": "docker", "description": "Docker details: whether it runs, VM CPUs and memory and its current use, running containers with CPU and memory, and disk used by images, containers, volumes and build cache with what can be reclaimed. Also the Docker guard: whether the VM holds memory it does not need (idle containers blocking Resource Saver) or has limits too big for this Mac, with the fix command.", "inputSchema": none},
         {"name": "clean_preview", "description": "Prepare a cleanup without deleting anything. Returns the exact folders and Docker commands for the given ids, sizes, a total and a one-time token for clean_run (valid 15 minutes). Show the list to the user.", "inputSchema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}, "description": "Item ids from clean_plan."}}, "required": ["ids"], "additionalProperties": false}},
         {"name": "clean_run", "description": "Run a cleanup prepared by clean_preview. diskclean shows the user a macOS dialog with the exact list and deletes nothing unless they click Clean there. Returns what was freed, or that the user declined.", "inputSchema": {"type": "object", "properties": {"token": {"type": "string"}}, "required": ["token"], "additionalProperties": false}}
     ])
@@ -338,6 +338,11 @@ fn docker_tool() -> Result<Value, String> {
         "vm": {"cpus": d.vm_cpus, "memory_limit": d.vm_mem.map(size), "cores_now": vm.map(|a| r2(a.cpu / 100.0)), "memory_now": vm.map(|a| size(a.mem))},
         "containers": d.containers.iter().map(|c| json!({"name": c.name, "cpu_percent": r2(c.cpu), "memory": c.mem, "net": c.net, "disk_io": c.block})).collect::<Vec<_>>(),
         "disk": d.df.iter().map(|r| json!({"type": r.kind, "count": r.count, "active": r.active, "size": size(r.size), "reclaimable": size(r.reclaimable)})).collect::<Vec<_>>(),
+        "guard": crate::guard::findings(&crate::guard::gather()).iter().map(|f| json!({
+            "finding": f.text,
+            "fix_command": f.action.as_ref().map(|a| format!("diskclean {}", a.args().join(" "))),
+            "fix_does": f.action.as_ref().map(|a| a.explain())})).collect::<Vec<_>>(),
+        "guard_note": "Fixes change Docker and stop containers: suggest the command to the user; do not run it yourself.",
     }))
 }
 
