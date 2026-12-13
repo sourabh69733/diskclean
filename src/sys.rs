@@ -5,6 +5,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 extern "C" {
     fn getuid() -> u32;
+    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+}
+
+/// Memory a process really costs, as Activity Monitor shows it: including
+/// its compressed and swapped-out pages, and all of a VM's guest memory.
+/// None for processes of other users.
+pub fn footprint(pid: u32) -> Option<u64> {
+    // rusage_info_v0: 16-byte uuid, then u64 fields; phys_footprint is the 8th.
+    let mut buf = [0u64; 12];
+    // SAFETY: flavor 0 writes one rusage_info_v0 (96 bytes) into a 96-byte buffer.
+    let r = unsafe { proc_pid_rusage(pid as i32, 0, buf.as_mut_ptr()) };
+    (r == 0 && buf[9] > 0).then_some(buf[9])
 }
 
 pub fn uid() -> u32 {

@@ -294,7 +294,7 @@ impl Monitor {
                     exe: p.exe().map(|e| e.display().to_string()).unwrap_or_default(),
                     name,
                     cpu: p.cpu_usage(),
-                    mem: p.memory(),
+                    mem: sys::footprint(pid).unwrap_or_else(|| p.memory()),
                     read: (du.read_bytes as f64 / secs) as u64,
                     write: (du.written_bytes as f64 / secs) as u64,
                     energy: slow.energy.get(&pid).copied().unwrap_or(0.0),

@@ -64,6 +64,9 @@ pub struct Sample {
     pub apps_cpu: Vec<(String, f32)>,
     /// Biggest apps by memory.
     pub apps_mem: Vec<(String, u64)>,
+    /// apps_mem is the real footprint (0.8+); before, it was resident size,
+    /// which misses compressed pages and most of a VM.
+    pub mem_footprint: bool,
 }
 
 fn clean(s: &str) -> String {
@@ -75,7 +78,7 @@ impl Sample {
         let cpu: Vec<String> = self.apps_cpu.iter().map(|(n, c)| format!("{}={c:.2}", clean(n))).collect();
         let mem: Vec<String> = self.apps_mem.iter().map(|(n, b)| format!("{}={b}", clean(n))).collect();
         format!(
-            "{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}{}\n",
             self.time,
             self.secs,
             self.cpu,
@@ -90,7 +93,8 @@ impl Sample {
             self.net_in,
             self.net_out,
             cpu.join("|"),
-            mem.join("|")
+            mem.join("|"),
+            if self.mem_footprint { "\tf" } else { "" }
         )
     }
 
@@ -119,6 +123,7 @@ impl Sample {
             net_out: f[12].parse().ok()?,
             apps_cpu: pairs(f[13]).into_iter().filter_map(|(n, v)| Some((n, v.parse().ok()?))).collect(),
             apps_mem: pairs(f[14].trim_end()).into_iter().filter_map(|(n, v)| Some((n, v.parse().ok()?))).collect(),
+            mem_footprint: f.get(15).is_some_and(|v| v.trim() == "f"),
         })
     }
 }
@@ -249,7 +254,7 @@ fn take() -> Result<Sample, String> {
         procs.insert(pid, (start, ms));
         let name = p.name().to_string_lossy().to_string();
         let app = monitor::app_of(pid, &name, p.exe());
-        *apps_mem.entry(app.clone()).or_default() += p.memory();
+        *apps_mem.entry(app.clone()).or_default() += sys::footprint(pid).unwrap_or_else(|| p.memory());
         if gap {
             continue;
         }
@@ -269,7 +274,7 @@ fn take() -> Result<Sample, String> {
     cpu_v.truncate(10);
     let mut mem_v: Vec<(String, u64)> = apps_mem.into_iter().collect();
     mem_v.sort_by(|a, b| b.1.cmp(&a.1));
-    mem_v.truncate(6);
+    mem_v.truncate(10);
 
     let cpu = match &prev {
         Some(p) if !gap && all > p.all => (busy - p.busy) as f32 * 100.0 / (all - p.all) as f32,
@@ -307,6 +312,7 @@ fn take() -> Result<Sample, String> {
         net_out,
         apps_cpu: cpu_v,
         apps_mem: mem_v,
+        mem_footprint: true,
     })
 }
 
