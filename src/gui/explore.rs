@@ -87,7 +87,7 @@ impl Explorer {
 
 /// Moves a file or folder to the Trash the way Finder does (Put Back works,
 /// and names already in the Trash are kept).
-fn to_trash(p: &Path) -> Result<(), String> {
+pub(super) fn to_trash(p: &Path) -> Result<(), String> {
     use objc2_foundation::{NSFileManager, NSString, NSURL};
     let url = NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()));
     NSFileManager::defaultManager()

@@ -538,7 +538,7 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
         }
         s.lock().unwrap().spots_scanning = true;
         let spots = spot_sizes(4);
-        save_spot_cache(&spots);
+        save_spot_cache(&spots, sys::now());
         let last = history::last().map(|h| h.time);
         let mut s = s.lock().unwrap();
         s.spots = spots;
@@ -839,12 +839,12 @@ fn spot_cache_file() -> std::path::PathBuf {
 /// the app's cache.
 pub fn measure_spots() -> Vec<SpotSize> {
     let v = spot_sizes(1);
-    save_spot_cache(&v);
+    save_spot_cache(&v, sys::now());
     v
 }
 
-fn save_spot_cache(spots: &[SpotSize]) {
-    let mut text = format!("{}\n", sys::now());
+fn save_spot_cache(spots: &[SpotSize], at: i64) {
+    let mut text = format!("{at}\n");
     for s in spots {
         let clean = |v: &str| v.replace(['\t', '\n'], " ");
         text.push_str(&format!(
@@ -862,6 +862,27 @@ fn save_spot_cache(spots: &[SpotSize]) {
         let _ = std::fs::create_dir_all(d);
     }
     let _ = std::fs::write(f, text);
+}
+
+/// Updates the sizes after cleaning `bytes` from the place at `root`, of which
+/// `trashed` went to the Trash, without measuring everything again.
+#[cfg(feature = "gui")]
+pub fn spot_cleaned(slow: &Mutex<Slow>, root: &std::path::Path, bytes: u64, trashed: u64) {
+    // Docker shrinks its disk image by its own amount: measure that one file.
+    let exact = root.is_file().then(|| scan::measure(&[root.to_path_buf()])[0].bytes);
+    let trash = sys::home().join(".Trash");
+    let mut s = slow.lock().unwrap();
+    for sp in &mut s.spots {
+        let p = sys::expand(&sp.path);
+        if p == root {
+            sp.bytes = exact.unwrap_or(sp.bytes.saturating_sub(bytes));
+        } else if p == trash {
+            sp.bytes += trashed;
+        }
+    }
+    if let Some(at) = s.spots_at {
+        save_spot_cache(&s.spots, at);
+    }
 }
 
 fn load_spot_cache() -> Option<(i64, Vec<SpotSize>)> {

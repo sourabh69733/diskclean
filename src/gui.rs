@@ -1,5 +1,6 @@
 //! `diskclean app`: native desktop window (egui). Uses the same data as `live`.
 
+mod cleaner;
 mod explore;
 mod images;
 mod keys;
@@ -54,7 +55,6 @@ const VIEWS: [(View, &str, &str); 9] = [
     (View::Disk, "▤", "Disk"),
     (View::Ask, "◇", "Ask AI"),
 ];
-
 
 /// A `diskclean` command run from a button, with its output.
 struct Job {
