@@ -85,6 +85,11 @@ fn entries(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
 /// Everything that can be cleaned now, with sizes.
 /// `days` overrides the age of every folder rule from clean.txt.
 pub fn plan(age_hours: u64, days: Option<u64>, dk: Option<&[docker::Row]>) -> Vec<Item> {
+    plan_only(age_hours, days, dk, &[])
+}
+
+/// `plan` for the given ids (all when empty), measuring only those.
+pub fn plan_only(age_hours: u64, days: Option<u64>, dk: Option<&[docker::Row]>, ids: &[&str]) -> Vec<Item> {
     let h = sys::home();
     let mut items = Vec::new();
 
@@ -169,7 +174,7 @@ pub fn plan(age_hours: u64, days: Option<u64>, dk: Option<&[docker::Row]>) -> Ve
         };
         cands.push(Cand { id: r.id, what: r.what, tier: Tier::Review, note, paths: entries(&r.dir, |_| true), min_age: d as i64 * 86_400, blocked: None });
     }
-    cands.retain(|c| !c.paths.is_empty());
+    cands.retain(|c| !c.paths.is_empty() && (ids.is_empty() || ids.contains(&c.id.as_str())));
 
     let all: Vec<PathBuf> = cands.iter().flat_map(|c| c.paths.iter().cloned()).collect();
     let stats = scan::measure(&all);
@@ -199,6 +204,7 @@ pub fn plan(age_hours: u64, days: Option<u64>, dk: Option<&[docker::Row]>) -> Ve
         };
         items.push(Item { id: c.id, what: c.what, note, tier: c.tier, bytes: Some(bytes), action });
     }
+    items.retain(|i| ids.is_empty() || ids.contains(&i.id.as_str()));
     items
 }
 
