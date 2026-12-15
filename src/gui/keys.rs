@@ -73,6 +73,7 @@ impl Gui {
             || self.show_keys
             || self.explore.as_ref().is_some_and(|e| e.trash.is_some())
             || self.images.confirm.is_some()
+            || self.cleaner.as_ref().is_some_and(|c| c.confirm)
     }
 
     pub(super) fn row_keys(&self, ctx: &egui::Context) -> RowKeys {

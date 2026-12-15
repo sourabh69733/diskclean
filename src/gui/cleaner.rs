@@ -451,6 +451,215 @@ impl Cleaner {
     }
 }
 
+impl Gui {
+    pub(super) fn cleaner(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let back = !self.modal_open() && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let Some(cl) = self.cleaner.as_mut() else { return };
+        let (mut close, mut reload, mut to_trash_page, mut browse) = (back, false, false, false);
+        ui.horizontal(|ui| {
+            close |= ui.button("← Disk").clicked();
+            ui.heading(RichText::new(format!("Clean: {}", cl.label)).strong());
+        });
+        ui.add_space(4.0);
+        muted(ui, sys::short(&cl.path));
+        ui.label(explain(cl.kind));
+        ui.add_space(6.0);
+
+        let mut st = cl.state.lock().unwrap();
+        let running = st.running.clone();
+        if let Some(o) = &st.outcome {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&o.text).color(GREEN));
+                if o.text.contains("Empty the Trash") && ui.small_button("Open Trash…").clicked() {
+                    to_trash_page = true;
+                }
+            });
+            for f in o.failed.iter().take(4) {
+                ui.label(RichText::new(f).color(YELLOW));
+            }
+            if o.failed.len() > 4 {
+                muted(ui, format!("and {} more not cleaned", o.failed.len() - 4));
+            }
+            ui.add_space(4.0);
+        }
+        let loading = cl.loading.load(Relaxed);
+        if let Some(f) = st.found.as_mut().filter(|_| !loading) {
+            if let Some(e) = &f.err {
+                ui.label(RichText::new(e).color(YELLOW));
+                if cl.path.is_dir() && ui.button("Open in Finder").clicked() {
+                    let _ = std::process::Command::new("open").arg(&cl.path).spawn();
+                }
+            }
+            let now = sys::now();
+            let free = running.is_none();
+            let picked: Vec<&Opt> = f.opts.iter().filter(|o| o.on && o.blocked.is_none()).collect();
+            let (n, bytes) = (picked.len(), picked.iter().map(|o| o.bytes).sum::<u64>());
+            let trash = picked.first().is_some_and(|o| goes_to_trash(o));
+            let can: u64 = f.opts.iter().filter(|o| o.blocked.is_none()).map(|o| o.bytes).sum();
+            let dated = f.opts.iter().any(|o| o.newest > 0);
+            ui.horizontal(|ui| {
+                let label = match (n, trash) {
+                    (0, _) => "Tick items to clean".to_string(),
+                    (_, true) => format!("Move {n} to Trash ({})…", size(bytes)),
+                    _ => format!("Clean {n} ({})…", size(bytes)),
+                };
+                if ui.add_enabled(n > 0 && free, egui::Button::new(RichText::new(label).color(if n > 0 { Color32::BLACK } else { MUTED })).fill(if n > 0 { ACCENT } else { CARD })).clicked() {
+                    cl.confirm = true;
+                }
+                let pick = |ui: &mut Ui, t: &str, f: &mut Found, want: &dyn Fn(&Opt) -> bool| {
+                    if ui.add_enabled(free, egui::Button::new(t)).clicked() {
+                        f.opts.iter_mut().for_each(|o| o.on = o.blocked.is_none() && want(o));
+                    }
+                };
+                if dated {
+                    for d in [14, 30] {
+                        pick(ui, &format!("Tick {d}+ days old"), f, &|o| now - o.newest >= d * DAY);
+                    }
+                }
+                pick(ui, "Tick all", f, &|_| true);
+                pick(ui, "None", f, &|_| false);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    reload |= ui.add_enabled(free, egui::Button::new("Measure again")).clicked();
+                    browse = cl.path.is_dir() && ui.button("Browse").clicked();
+                });
+            });
+            if let Some(r) = &running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Cleaning {r}"));
+                });
+            }
+            ui.add_space(6.0);
+            let small = if f.small.0 > 0 { format!(" · {} items under 1 MB not shown ({})", f.small.0, size(f.small.1)) } else { String::new() };
+            card(ui, &format!("{} ITEMS · {} can be cleaned{small}", f.opts.len(), size(can)), |ui| {
+                if f.opts.is_empty() {
+                    muted(ui, "Nothing to clean here right now.");
+                    return;
+                }
+                let mut toggled = None;
+                TableBuilder::new(ui)
+                    .id_salt("cleaner")
+                    .striped(true)
+                    .sense(egui::Sense::click())
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::exact(28.0))
+                    .column(Column::remainder().at_least(220.0).clip(true))
+                    .column(Column::exact(90.0))
+                    .column(Column::exact(90.0))
+                    .column(Column::exact(330.0).clip(true))
+                    .header(24.0, |mut h| {
+                        for t in ["", "Item", "Size", "Changed", "Note"] {
+                            h.col(|ui| {
+                                ui.label(RichText::new(t).strong().color(MUTED));
+                            });
+                        }
+                    })
+                    .body(|body| {
+                        body.rows(26.0, f.opts.len(), |mut r| {
+                            let i = r.index();
+                            let o = &mut f.opts[i];
+                            let ok = o.blocked.is_none() && free;
+                            r.col(|ui| {
+                                ui.add_enabled(ok, egui::Checkbox::without_text(&mut o.on));
+                            });
+                            r.col(|ui| {
+                                ui.add(egui::Label::new(RichText::new(&o.name).color(if o.blocked.is_some() { MUTED } else { TEXT })).truncate().selectable(false));
+                            });
+                            r.col(|ui| {
+                                ui.label(RichText::new(if o.bytes > 0 { size(o.bytes) } else { "?".into() }).strong());
+                            });
+                            r.col(|ui| muted(ui, if o.newest > 0 { crate::fmt::ago(now - o.newest) } else { String::new() }));
+                            r.col(|ui| {
+                                let (t, c) = match &o.blocked {
+                                    Some(b) => (b, YELLOW),
+                                    None => (&o.note, MUTED),
+                                };
+                                ui.add(egui::Label::new(RichText::new(t).color(c)).truncate()).on_hover_text(t);
+                            });
+                            if r.response().clicked() && ok {
+                                toggled = Some(i);
+                            }
+                        });
+                    });
+                if let Some(i) = toggled {
+                    f.opts[i].on = !f.opts[i].on;
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Measuring what is inside… big folders take up to a minute.");
+            });
+        }
+        // Test hook: tick everything and show the confirmation (nothing runs without a click).
+        if !loading && self.shot.is_some() && std::env::var_os("DISKCLEAN_CLEAN_CONFIRM").is_some() {
+            if let Some(f) = st.found.as_mut() {
+                f.opts.iter_mut().for_each(|o| o.on = o.blocked.is_none());
+                cl.confirm = f.opts.iter().any(|o| o.on);
+            }
+        }
+        let need = st.found.is_none();
+        if reload {
+            st.found = None;
+            st.outcome = None;
+        }
+        drop(st);
+        if need || reload {
+            cl.load();
+        }
+        if browse {
+            self.explore = Some(explore::Explorer::open(cl.path.clone()));
+            close = true;
+        }
+        if to_trash_page {
+            self.cleaner = Some(Cleaner::open("Trash", sys::home().join(".Trash")));
+        } else if close {
+            self.cleaner = None;
+        }
+    }
+
+    pub(super) fn cleaner_modal(&mut self, ctx: &egui::Context) {
+        let Some(cl) = self.cleaner.as_mut().filter(|c| c.confirm) else { return };
+        let picked: Vec<Opt> = {
+            let st = cl.state.lock().unwrap();
+            st.found.as_ref().map(|f| f.opts.iter().filter(|o| o.on && o.blocked.is_none()).cloned().collect()).unwrap_or_default()
+        };
+        let trash = picked.first().is_some_and(goes_to_trash);
+        let total: u64 = picked.iter().map(|o| o.bytes).sum();
+        let items = if picked.len() == 1 { "item" } else { "items" };
+        let mut go = false;
+        let r = egui::Modal::new(egui::Id::unique("diskclean-cleaner")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.heading(if trash { format!("Move {} {items} to the Trash?", picked.len()) } else { format!("Delete {} {items}?", picked.len()) });
+            ui.label(format!("{} from {}.", size(total), cl.label));
+            ui.label(explain(cl.kind));
+            ui.add_space(4.0);
+            for o in picked.iter().take(8) {
+                ui.add(egui::Label::new(RichText::new(format!("{}  {}", size(o.bytes), o.name)).color(MUTED)).truncate());
+            }
+            if picked.len() > 8 {
+                muted(ui, format!("and {} more", picked.len() - 8));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new(if trash { "Move to Trash" } else { "Delete" }).color(Color32::WHITE)).fill(RED)).clicked() {
+                    go = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cl.confirm = false;
+                }
+            });
+        });
+        if go {
+            cl.confirm = false;
+            cl.run(&self.mon.slow, ctx);
+        } else if r.should_close() {
+            cl.confirm = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

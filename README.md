@@ -131,6 +131,27 @@ diskclean blame --hours 6
 The app shows the same in History (⌘2), and Claude or Codex can use it
 through the `blame` tool.
 
+## Clean one place
+
+In the app, Disk (⌘8) > **Clean…** next to a watched place lists what is
+inside, with a tick box per item. Nothing is ticked at first, and you confirm
+before anything goes.
+
+| Place | Items | What happens |
+| --- | --- | --- |
+| Work folders, Downloads, your own `watch.txt` folders | each file or folder | to the Trash |
+| Android SDK | each NDK, build tools, platform, emulator image | to the Trash |
+| Claude app VM | each VM bundle | to the Trash |
+| App caches | each app's cache | deleted |
+| Ollama models | each model | `ollama rm` |
+| Docker disk image | build cache, untagged and unused images | Docker prune |
+| Temp folders | old temp folders, idle Claude sessions | deleted |
+| Trash | each item | deleted for good |
+
+Locked items show why: changed in the last 24 hours (or the days set in
+`clean.txt`), the app is open, or an emulator uses the image. The age and app
+checks run again right before each item goes.
+
 ## Docker guard
 
 Docker's VM keeps the memory it has touched, up to its limit, even when its

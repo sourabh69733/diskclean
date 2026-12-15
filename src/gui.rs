@@ -56,6 +56,7 @@ const VIEWS: [(View, &str, &str); 9] = [
     (View::Ask, "◇", "Ask AI"),
 ];
 
+
 /// A `diskclean` command run from a button, with its output.
 struct Job {
     title: String,
@@ -84,6 +85,8 @@ struct Gui {
     /// Samples and alerts from `diskclean record`, reloaded every minute.
     hist: Option<(Instant, Vec<crate::record::Sample>, Vec<crate::record::Alert>)>,
     explore: Option<explore::Explorer>,
+    /// Open Clean page of one watched place.
+    cleaner: Option<cleaner::Cleaner>,
     images: images::Images,
     /// Reload the image list once the running job ends.
     reload_images: bool,
@@ -155,6 +158,7 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 hist_spots: Vec::new(),
                 hist: None,
                 explore: None,
+                cleaner: None,
                 images: images::Images::default(),
                 reload_images: false,
                 sel_app: None,
@@ -171,6 +175,11 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
             // Test hook: open the folder browser at a path.
             if let Some(p) = std::env::var("DISKCLEAN_BROWSE").ok().filter(|p| !p.is_empty()) {
                 g.explore = Some(explore::Explorer::open(sys::expand(&p)));
+                g.set_view(View::Disk);
+            }
+            // Test hook: open the Clean page of a path.
+            if let Some(p) = std::env::var("DISKCLEAN_CLEAN").ok().filter(|p| !p.is_empty()) {
+                g.cleaner = Some(cleaner::Cleaner::open(&p, sys::expand(&p)));
                 g.set_view(View::Disk);
             }
             Ok(Box::new(g))
@@ -436,7 +445,7 @@ impl eframe::App for Gui {
                 }
                 area.show(ui, |ui| match self.view {
                     View::Overview => self.overview(ui, &slow),
-                    View::History => self.history(ui),
+                    View::History => self.history(ui, &slow),
                     View::Apps => self.apps(ui),
                     View::Processes => self.procs(ui),
                     View::Power => self.power(ui, &slow),
@@ -676,7 +685,7 @@ impl Gui {
 
     // ------------------------------------------------------------ history
 
-    fn history(&mut self, ui: &mut Ui) {
+    fn history(&mut self, ui: &mut Ui, slow: &Slow) {
         use crate::past::{self, clock, core_time, span};
         use crate::record;
         if self.hist.as_ref().is_none_or(|(t, _, _)| t.elapsed() > Duration::from_secs(60)) {
@@ -883,17 +892,29 @@ impl Gui {
         let grew = past::folder_growth(&self.hist_spots, from);
         if !grew.is_empty() {
             ui.add_space(10.0);
+            let mut clean_place = None;
             card(ui, "WATCHED PLACES THAT CHANGED", |ui| {
-                egui::Grid::new("grew").num_columns(3).spacing([24.0, 6.0]).show(ui, |ui| {
+                egui::Grid::new("grew").num_columns(4).spacing([24.0, 6.0]).show(ui, |ui| {
                     for (label, a, b) in grew.iter().take(8) {
                         let (t, col) = if b >= a { (format!("+{}", gb(b - a)), RED) } else { (format!("-{}", gb(a - b)), GREEN) };
                         ui.label(RichText::new(t).color(col).strong());
                         ui.label(label);
                         muted(ui, format!("{} -> {}", gb(*a), gb(*b)));
+                        if let Some(sp) = slow.spots.iter().find(|s| s.label == *label) {
+                            if ui.small_button("Clean…").clicked() {
+                                clean_place = Some(cleaner::Cleaner::open(&sp.label, sys::expand(&sp.path)));
+                            }
+                        }
                         ui.end_row();
                     }
                 });
             });
+            if clean_place.is_some() {
+                self.cleaner = clean_place;
+                self.explore = None;
+                // Not set_view: it locks `slow`, which is held while drawing.
+                self.view = View::Disk;
+            }
         }
         ui.add_space(6.0);
         muted(ui, "Per-app CPU covers your own apps; system processes such as WindowServer are only in the total.");
@@ -1382,6 +1403,10 @@ impl Gui {
             self.explorer(ui);
             return;
         }
+        if self.cleaner.is_some() {
+            self.cleaner(ui);
+            return;
+        }
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Disk").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1423,12 +1448,13 @@ impl Gui {
         let last_report = slow.last_report;
         let mut rescan = false;
         let mut browse: Option<std::path::PathBuf> = None;
+        let mut clean_place: Option<cleaner::Cleaner> = None;
         card(ui, &format!("WATCHED PLACES · {when}"), |ui| {
             if let Some(t) = last_report {
                 muted(ui, format!("Change is since the last `diskclean` report ({}).", crate::fmt::ago(now - t)));
             }
-            egui::Grid::new("spots").striped(true).num_columns(6).spacing([22.0, 6.0]).show(ui, |ui| {
-                for h in ["Place", "Size", "Change", "Last write", "How to free", ""] {
+            egui::Grid::new("spots").striped(true).num_columns(5).spacing([28.0, 6.0]).show(ui, |ui| {
+                for h in ["Place", "Size", "Change", "Last write", ""] {
                     ui.label(RichText::new(h).strong().color(MUTED));
                 }
                 ui.end_row();
@@ -1442,8 +1468,10 @@ impl Gui {
                         None => ui.label(""),
                     };
                     muted(ui, if sp.newest > 0 { crate::fmt::age(now - sp.newest) } else { String::new() });
-                    muted(ui, &sp.hint);
                     ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("Clean…").color(Color32::BLACK)).fill(ACCENT).small()).on_hover_text("Pick what to clean in this place").clicked() {
+                            clean_place = Some(cleaner::Cleaner::open(&sp.label, sys::expand(&sp.path)));
+                        }
                         if ui.small_button("Browse").on_hover_text("See what is inside, biggest first").clicked() {
                             browse = Some(sys::expand(&sp.path));
                         }
@@ -1464,6 +1492,9 @@ impl Gui {
         }
         if let Some(p) = browse {
             self.explore = Some(explore::Explorer::open(p));
+        }
+        if clean_place.is_some() {
+            self.cleaner = clean_place;
         }
         ui.add_space(10.0);
         let (mut preview, mut clean) = (false, false);
@@ -1537,6 +1568,7 @@ impl Gui {
     fn modals(&mut self, ctx: &egui::Context) {
         self.shortcuts_modal(ctx);
         self.explorer_modal(ctx);
+        self.cleaner_modal(ctx);
         self.images_modal(ctx);
         if self.reload_images && self.job.as_ref().is_none_or(|j| j.done.load(Relaxed)) {
             self.reload_images = false;
