@@ -129,6 +129,9 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
     let mon = Monitor::new(true)?;
     let view = std::env::var("DISKCLEAN_VIEW").ok().and_then(|v| v.parse::<usize>().ok()).and_then(|i| VIEWS.get(i.wrapping_sub(1))).map_or(View::Overview, |v| v.0);
     let shot = std::env::var("DISKCLEAN_SHOT").ok().map(|p| (p, Instant::now(), false));
+    if shot.is_none() {
+        crate::bar::ensure_running();
+    }
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("diskclean")

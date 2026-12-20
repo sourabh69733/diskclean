@@ -98,6 +98,9 @@ plugged in). Its menu lists CPU, memory, battery, disk and the busiest apps righ
 now, and has Open diskclean, What happened today, and switches for recording,
 alerts and starting at login. No window, no Dock icon; about 1% of one core.
 
+Opening the desktop app shows it too. It stays after you close the app, until you
+pick Quit in its menu; the next time you open the app it comes back.
+
 `diskclean bar --install` starts it now and at every login; `--uninstall` removes it.
 
 ## Desktop app extras

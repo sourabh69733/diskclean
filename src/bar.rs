@@ -330,6 +330,20 @@ fn write_plist() -> Result<(), String> {
     fs::write(&path, plist).map_err(|e| e.to_string())
 }
 
+/// Called when the desktop app opens: shows the menu bar item if it is not
+/// there yet. It runs on its own, so it stays after the app closes, until
+/// Quit in its menu.
+pub fn ensure_running() {
+    std::thread::spawn(|| {
+        let helper = sys::bar_exe();
+        if !helper.exists() || sys::run("pgrep", &["-f", &format!("{} bar", helper.display())], Duration::from_secs(5)).is_some() {
+            return;
+        }
+        // -g: do not take focus from the app's window.
+        let _ = std::process::Command::new("open").arg("-g").arg(sys::bar_bundle()).args(["--args", "bar"]).status();
+    });
+}
+
 pub fn run(raw: &[String]) -> Result<(), String> {
     let domain = format!("gui/{}", sys::uid());
     match raw.first().map(String::as_str) {
