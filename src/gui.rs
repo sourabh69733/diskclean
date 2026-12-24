@@ -83,6 +83,7 @@ struct Gui {
     last: Instant,
     paused: bool,
     shot: Option<(String, Instant, bool)>,
+    shot_step: usize,
     hist_hours: i64,
     /// The recorder's measurements of watched places (every 6 hours).
     hist_spots: Vec<crate::record::SpotRec>,
@@ -162,6 +163,7 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 last: Instant::now(),
                 paused: false,
                 shot,
+                shot_step: 0,
                 hist_hours: 24,
                 hist_spots: Vec::new(),
                 hist: None,
@@ -427,6 +429,28 @@ fn save_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<()> {
 // ---------------------------------------------------------------- app
 
 impl eframe::App for Gui {
+    /// Test hook: with DISKCLEAN_SHOT, DISKCLEAN_INPUT="x,y;@x,y;esc" sends one
+    /// step every 1.5 s from second 3: a click, only a hover (@), or Escape.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some((_, start, _)) = &self.shot else { return };
+        let due = (start.elapsed().as_secs_f32() - 3.0) / 1.5;
+        let Ok(steps) = std::env::var("DISKCLEAN_INPUT") else { return };
+        let Some(step) = steps.split(';').nth(self.shot_step).filter(|_| due >= self.shot_step as f32) else { return };
+        self.shot_step += 1;
+        if step == "esc" {
+            raw.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            return;
+        }
+        let Some((Ok(x), Ok(y))) = step.trim_start_matches('@').split_once(',').map(|(x, y)| (x.parse(), y.parse())) else { return };
+        let pos = egui::pos2(x, y);
+        raw.events.push(egui::Event::PointerMoved(pos));
+        if !step.starts_with('@') {
+            for pressed in [true, false] {
+                raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            }
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Hidden or minimized: stop collecting until the window is back.
         let hidden = ctx.input(|i| i.viewport().minimized == Some(true) || i.viewport().occluded == Some(true));
