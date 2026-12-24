@@ -129,6 +129,28 @@ It shows sizes and page states, never what is in the memory. macOS does not
 allow the inside view for system processes, and keeps some app folders private;
 those are shown as locked. Memory and disk have separate height scales.
 
+## Pointers view (⌘P)
+
+Watch pointers change in a program while it runs. diskclean starts a small demo
+program, `diskclean-lab`, and reads its memory from outside about 200 times a
+second: every number, address and arrow on screen comes from there.
+
+- Five scenes: linked list (with reverse), search tree (with rotations),
+  growing array, hash table and use after free. The last one is a real security
+  bug: an old pointer ends up reading someone else's data.
+- Next to the drawing: the line of the program that just ran, the raw bytes of a
+  block (hover one, or click to keep it) and the last writes. Below it: the same
+  blocks in address order.
+- Orange was just written, red points at freed memory. What you see in a freed
+  block is what macOS left there.
+- Space pauses the program, → runs one line. Full speed lets it run without
+  waiting, millions of steps a second, and uses one CPU core.
+
+Only this demo program can be watched. macOS lets one program read another's
+memory only if that one is signed to allow it (`get-task-allow`); `install.sh`
+signs the demo that way, and the apps you download normally are not. The program
+pauses when you leave the view and quits a minute later.
+
 ## Battery, heat and memory blame
 
 ```bash
@@ -255,6 +277,7 @@ runs one tool by hand.
 | Keys | What |
 |---|---|
 | ⌘1 … ⌘0 | Switch view (⌘9 is Ask AI, ⌘0 is City) |
+| ⌘P | Pointers view; there, Space pauses the program and → runs one line |
 | ⌘F | Filter apps and processes by name |
 | Esc | Leave or clear the filter, close a popup, go up a folder in Browse |
 | ↑ ↓ | Select a row in Apps, Processes or Browse |
