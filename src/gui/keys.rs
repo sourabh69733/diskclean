@@ -28,9 +28,9 @@ pub(super) fn register_global(ctx: &egui::Context, hit: &Arc<AtomicBool>) -> Opt
 
 /// Shortcuts shown in the ⌘? window: (keys, what).
 const SHORTCUTS: &[(&str, &str)] = &[
-    ("⌘1 … ⌘9", "Switch view (⌘9 is Ask AI)"),
+    ("⌘1 … ⌘0", "Switch view (⌘9 is Ask AI, ⌘0 is City)"),
     ("⌘F", "Filter apps and processes by name; in Ask AI, type a question"),
-    ("Esc", "Leave the filter, clear it, close a popup, or go up a folder in Browse"),
+    ("Esc", "Leave the filter, clear it, close a popup, go up a folder in Browse, or leave a building in City"),
     ("↑  ↓", "Select a row in Apps, Processes or Browse"),
     ("Return", "Apps: show its processes · Browse: open the folder"),
     ("⌘⌫", "Quit the selected app or process, or move the selected item to the Trash (asks first)"),
@@ -103,7 +103,7 @@ impl Gui {
         if self.modal_open() {
             return;
         }
-        const NUMS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        const NUMS: [Key; 10] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::Num0];
         for (i, k) in NUMS.iter().enumerate() {
             if ctx.input_mut(|inp| inp.consume_key(Modifiers::COMMAND, *k)) {
                 self.set_view(VIEWS[i].0);

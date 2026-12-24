@@ -1,5 +1,6 @@
 //! `diskclean app`: native desktop window (egui). Uses the same data as `live`.
 
+mod city;
 mod cleaner;
 mod explore;
 mod images;
@@ -43,9 +44,10 @@ enum View {
     Docker,
     Disk,
     Ask,
+    City,
 }
 
-const VIEWS: [(View, &str, &str); 9] = [
+const VIEWS: [(View, &str, &str); 10] = [
     (View::Overview, "◉", "Overview"),
     (View::History, "◷", "History"),
     (View::Apps, "▦", "Apps"),
@@ -55,6 +57,7 @@ const VIEWS: [(View, &str, &str); 9] = [
     (View::Docker, "◈", "Docker"),
     (View::Disk, "▤", "Disk"),
     (View::Ask, "◇", "Ask AI"),
+    (View::City, "◆", "City"),
 ];
 
 
@@ -88,6 +91,7 @@ struct Gui {
     explore: Option<explore::Explorer>,
     /// Open Clean page of one watched place.
     cleaner: Option<cleaner::Cleaner>,
+    city: city::City,
     images: images::Images,
     /// Reload the image list once the running job ends.
     reload_images: bool,
@@ -163,6 +167,7 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 hist: None,
                 explore: None,
                 cleaner: None,
+                city: city::City::default(),
                 images: images::Images::default(),
                 reload_images: false,
                 sel_app: None,
@@ -180,6 +185,15 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
             if let Some(p) = std::env::var("DISKCLEAN_BROWSE").ok().filter(|p| !p.is_empty()) {
                 g.explore = Some(explore::Explorer::open(sys::expand(&p)));
                 g.set_view(View::Disk);
+            }
+            // Test hook: open the city of an app.
+            if let Some(a) = std::env::var("DISKCLEAN_CITY").ok().filter(|a| !a.is_empty()) {
+                let pid = g.mon.snap.procs.iter().filter(|p| p.app == a).max_by_key(|p| p.mem).map(|p| p.pid);
+                g.city.open(Some(a));
+                if let Some(pid) = pid.filter(|_| std::env::var_os("DISKCLEAN_CITY_INSIDE").is_some()) {
+                    g.city.enter(pid, "Main".into());
+                }
+                g.set_view(View::City);
             }
             // Test hook: open the Clean page of a path.
             if let Some(p) = std::env::var("DISKCLEAN_CLEAN").ok().filter(|p| !p.is_empty()) {
@@ -465,6 +479,7 @@ impl eframe::App for Gui {
                     View::Docker => self.docker(ui, &slow),
                     View::Disk => self.disk(ui, &slow),
                     View::Ask => self.ask_view(ui),
+                    View::City => self.city(ui, &slow),
                 });
             });
         self.modals(ui.ctx());
@@ -497,7 +512,7 @@ impl Gui {
             let sel = self.view == v;
             let text = RichText::new(format!("{icon}   {name}")).size(15.0).color(if sel { Color32::WHITE } else { TEXT });
             let b = egui::Button::new(text)
-                .right_text(RichText::new(format!("⌘{}", i + 1)).size(11.0).color(MUTED))
+                .right_text(RichText::new(format!("⌘{}", (i + 1) % 10)).size(11.0).color(MUTED))
                 .fill(if sel { Color32::from_rgb(40, 70, 95) } else { Color32::TRANSPARENT })
                 .stroke(Stroke::NONE)
                 .min_size(Vec2::new(ui.available_width(), 34.0));
