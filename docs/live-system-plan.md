@@ -160,8 +160,8 @@ Two numbers that make the deep levels real [M]:
 
 - The user's own programs ran about 3.7 billion instructions a second in a 3 second sample.
 - Fetching data took 1.2 ns from the nearest cache, 5 to 6 ns from the next one and about
-  100 ns from main memory. In kid terms: if the pencil on your desk takes 1 second, the
-  one in main memory takes about a minute and a half.
+  100 ns from main memory. In kid terms: if taking a pencil from your pocket (cache)
+  takes 1 second, taking one from the big desk (memory) takes about a minute and a half.
 
 ## 3. Which picture
 
