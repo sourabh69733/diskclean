@@ -7,7 +7,9 @@ extern "C" {
     fn getuid() -> u32;
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
     #[cfg(feature = "gui")]
-    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut Region, size: i32) -> i32;
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut std::ffi::c_void, size: i32) -> i32;
+    #[cfg(feature = "gui")]
+    fn proc_pidpath(pid: i32, buffer: *mut u8, size: u32) -> i32;
     #[cfg(feature = "gui")]
     fn proc_listallpids(buffer: *mut u32, size: i32) -> i32;
     #[cfg(feature = "gui")]
@@ -44,7 +46,7 @@ pub fn regions(pid: u32) -> Vec<Region> {
         let mut r = Region::default();
         let n = std::mem::size_of::<Region>() as i32;
         // SAFETY: the kernel writes at most `n` bytes, the size of `Region`.
-        if unsafe { proc_pidinfo(pid as i32, PROC_PIDREGIONINFO, at, &mut r, n) } != n || r.size == 0 {
+        if unsafe { proc_pidinfo(pid as i32, PROC_PIDREGIONINFO, at, (&raw mut r).cast(), n) } != n || r.size == 0 {
             return v;
         }
         at = r.addr.saturating_add(r.size);
@@ -98,6 +100,29 @@ pub fn tick_ns() -> f64 {
     // SAFETY: the kernel writes two u32 (numerator, denominator).
     unsafe { mach_timebase_info(t.as_mut_ptr()) };
     if t[1] == 0 { 1.0 } else { t[0] as f64 / t[1] as f64 }
+}
+
+/// Parent and short name (15 letters) of any process, also of one that just quit.
+#[cfg(feature = "gui")]
+pub fn parent_of(pid: u32) -> Option<(u32, String)> {
+    const PROC_PIDT_SHORTBSDINFO: i32 = 13;
+    // proc_bsdshortinfo: pid, ppid, pgid, status, 16 letters, 8 more numbers.
+    let mut b = [0u8; 64];
+    // SAFETY: the kernel writes at most 64 bytes. Argument 1: zombies too.
+    if unsafe { proc_pidinfo(pid as i32, PROC_PIDT_SHORTBSDINFO, 1, b.as_mut_ptr().cast(), 64) } != 64 {
+        return None;
+    }
+    let name = b[16..32].split(|c| *c == 0).next().unwrap_or(&[]);
+    Some((u32::from_ne_bytes([b[4], b[5], b[6], b[7]]), String::from_utf8_lossy(name).to_string()))
+}
+
+/// The program file of any process that still runs.
+#[cfg(feature = "gui")]
+pub fn path_of(pid: u32) -> Option<String> {
+    let mut b = [0u8; 4096];
+    // SAFETY: the kernel writes at most the given number of bytes.
+    let n = unsafe { proc_pidpath(pid as i32, b.as_mut_ptr(), b.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&b[..n as usize]).to_string())
 }
 
 /// Every running process.

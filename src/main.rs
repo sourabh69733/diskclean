@@ -17,6 +17,8 @@ mod chip;
 mod lab;
 #[cfg(feature = "gui")]
 mod live;
+#[cfg(feature = "gui")]
+mod moves;
 mod mcp;
 mod monitor;
 mod past;
