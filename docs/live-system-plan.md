@@ -1,6 +1,6 @@
 # Plan: the whole Mac, live, as a town
 
-Status: steps 1 (0.13.0) and 2 (0.14.0) are built. The rest is a plan.
+Status: steps 1 (0.13.0), 2 (0.14.0) and 3 (0.15.0) are built. The rest is a plan.
 
 ## The answer
 
@@ -57,7 +57,7 @@ During the probes 728 to 754 processes were running, 533 to 564 of them the user
 | GPU time per process | IORegistry `AGXDeviceUserClient` | 48 processes [M] | 0.7 ms [M] | 1 a second |
 | P and E core load and speed, GPU load | IOReport (private library) | all 8 cores, GPU [M] | 1.1 to 1.4 ms [M] | 1 a second |
 | Memory traffic in GB/s: whole chip, P cores, E cores, GPU | IOReport `PMP / DCS BW` (private) | real, see "The machine" below [M] | 2.6 to 3.9 ms for this and the next 3 rows [M] | 1 a second |
-| Interrupts by device: SSD, screen, GPU, Wi-Fi, keyboard and trackpad | IOReport interrupt counts (private) | counts only [M]; which name is which device [B] | same | 1 a second |
+| Interrupts by device: SSD, screen, GPU, trackpad | IOReport interrupt counts (private) | counts only [M]; which name is which device [B] | same | 1 a second |
 | Frames the screen showed | IOReport `DCP / display stats` (private) | 55 to 63 in about a second [M] | same | 1 a second |
 | Bytes through the SSD controller | IOReport `ANS2 / BW Monitor` (private) | whole Mac [M] | same | 1 a second |
 | Instructions and cycles per process | `proc_pid_rusage` v6 | own: all; others: none [M] | part of the read above | 2 a second |
@@ -103,6 +103,9 @@ Details that shaped the plan:
   so 39.5 read and 39.5 written. The chip counter said 79.3 GB/s in total, 40.8 read and
   40.5 written; calm, it said 8.5 [M]. The counters for the P and E cores stop at 32 GB/s,
   so there "32" means "32 or more" [M].
+- **Counters rest with their part.** While a part is switched off its memory counter takes no
+  readings, so averages must be over all of the time, not only its own readings [M].
+- **No Wi-Fi interrupts.** None showed up while pinging the router [M].
 - **Chip power is mostly hidden.** IOReport's energy group listed 149 channels, but only
   GPU energy was above zero while the CPU was clearly busy [M]. The Neural Engine channel
   also read zero, which may mean idle or hidden. Per process, only Neural Engine memory
@@ -233,7 +236,7 @@ journeys was found in the tools above.
 places are drawn for clarity, not copied from the silicon, and the view says so.
 
 ```
-   [keyboard, Wi-Fi]                 [screen]
+   [keyboard, trackpad]              [screen]
           | knock                       ^ frames
    [4 fast workers] [4 calm workers]  [painter = GPU]
           \\ ______ traffic _______ //
@@ -377,10 +380,10 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   land, change it here, before the bigger steps.
 - *Budget:* 12% while playing, 0 extra otherwise.
 
-**Step 3. The machine.**
+**Step 3. The machine.** Built.
 - *See:* the floor plan: cores, desk, painter, warehouse and screen, with traffic between them.
 - *Data:* IOReport (core load and speed, memory traffic, GPU, SSD, interrupts, frames), 1 a second.
-- *Files:* `src/sys.rs` (IOReport calls), `src/live.rs`, new `src/gui/machine.rs`.
+- *Files:* new `src/chip.rs` (IOReport calls), new `src/gui/machine.rs`.
 - *Test:* a program that copies a known amount of memory shows that rate, give or take 10%; a missing
   or renamed counter hides its part with a note and nothing else breaks.
 - *Budget:* 14%, of which data 2.5%.
@@ -458,7 +461,8 @@ below "instructions and cycles" is explained, not live.
 ## 8. What is still unknown
 
 - Whether the time stamp of a key press can be read from egui's window, and how exact it is.
-- Which interrupt names belong to the keyboard and trackpad. The guess comes from the names.
+- Whether the built-in keyboard uses the same interrupts as the trackpad. The trackpad's follow
+  pointer movement one to one [M].
 - Whether the chip counters keep their names on other Macs or after a macOS update.
 - Root tools, permissions and any helper: read about, not run.
 - Behavior on other Macs. Intel and other chips have different core, GPU and sensor names.

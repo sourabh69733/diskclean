@@ -130,6 +130,11 @@ them. Every building has the same ground floor, so small ones have windows too.
 - Click a process to go inside: its memory in address order, one square per
   block. Orange squares are in a region that just grew or shrank.
 - Click a warehouse to browse the folder. Esc goes back out.
+- **The machine**, one floor below: the chip's fast and calm cores as workers,
+  memory as the desk they share, the GPU as a painter, the SSD as a warehouse,
+  and the devices that interrupt them. Carts, trucks and hammers move as fast
+  as the chip's own counters say. No password needed, but the counters are
+  private to macOS: one that an update removes shows "not readable".
 - **Follow a key press**: press Space and watch it travel from the keyboard to
   the screen, slowed down. Three of the six steps show the real times of your
   press; the others say that they are explained, not measured. diskclean
