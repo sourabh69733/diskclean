@@ -6,6 +6,44 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 extern "C" {
     fn getuid() -> u32;
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    #[cfg(feature = "gui")]
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut Region, size: i32) -> i32;
+}
+
+/// `struct proc_regioninfo`: one mapped range of a process. Counts are in pages.
+#[cfg(feature = "gui")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Region {
+    _prot: [u32; 4],
+    _offset: u64,
+    _a: [u32; 3],
+    pub resident: u32,
+    _shared_now_private: u32,
+    pub swapped: u32,
+    pub dirtied: u32,
+    _b: [u32; 7],
+    pub addr: u64,
+    pub size: u64,
+}
+
+/// Every mapped range of a process in address order; sizes and page states
+/// only, never contents. Empty for processes of other users.
+#[cfg(feature = "gui")]
+pub fn regions(pid: u32) -> Vec<Region> {
+    const PROC_PIDREGIONINFO: i32 = 7;
+    let mut v = Vec::new();
+    let mut at = 0u64;
+    loop {
+        let mut r = Region::default();
+        let n = std::mem::size_of::<Region>() as i32;
+        // SAFETY: the kernel writes at most `n` bytes, the size of `Region`.
+        if unsafe { proc_pidinfo(pid as i32, PROC_PIDREGIONINFO, at, &mut r, n) } != n || r.size == 0 {
+            return v;
+        }
+        at = r.addr.saturating_add(r.size);
+        v.push(r);
+    }
 }
 
 /// Memory a process really costs, as Activity Monitor shows it: including

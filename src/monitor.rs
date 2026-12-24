@@ -677,6 +677,24 @@ fn parse_top_power(out: &str) -> HashMap<u32, f32> {
     m
 }
 
+/// Compressed (or swapped out) memory per pid, for every user's processes.
+#[cfg(feature = "gui")]
+pub fn compressed() -> HashMap<u32, u64> {
+    sys::run("top", &["-l", "1", "-stats", "pid,cmprs"], Duration::from_secs(10)).map_or_else(HashMap::new, |o| parse_top_compressed(&o))
+}
+
+#[cfg(any(feature = "gui", test))]
+fn parse_top_compressed(out: &str) -> HashMap<u32, u64> {
+    out.lines()
+        .skip_while(|l| !l.starts_with("PID"))
+        .skip(1)
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((f.next()?.parse().ok()?, crate::fmt::parse_size(f.next()?.trim_end_matches(['+', '-']))?))
+        })
+        .collect()
+}
+
 /// Network bytes per second per pid, from the second `nettop` sample.
 fn nettop() -> HashMap<u32, (u64, u64)> {
     sys::run("nettop", &["-P", "-L", "2", "-d", "-s", "1", "-x", "-J", "bytes_in,bytes_out"], Duration::from_secs(8))
@@ -1158,5 +1176,11 @@ mod tests {
         assert_eq!(app_name("python3.12", None), "Python");
         assert_eq!(app_name("com.docker.backend", None), "Docker");
         assert_eq!(app_name("zsh", None), "zsh");
+    }
+
+    #[test]
+    fn compressed_memory_from_top() {
+        let m = parse_top_compressed("Processes: 3\n\nPID    CMPRS\n817    142M \n95    0B\n12    1024K+\n7   2G\n");
+        assert_eq!((m[&817], m[&95], m[&12], m[&7]), (142 << 20, 0, 1 << 20, 2 << 30));
     }
 }
