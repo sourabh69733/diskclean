@@ -12,6 +12,8 @@ mod gui;
 mod guard;
 mod history;
 #[cfg(feature = "gui")]
+mod chip;
+#[cfg(feature = "gui")]
 mod lab;
 #[cfg(feature = "gui")]
 mod live;
