@@ -1,6 +1,6 @@
 # Plan: the whole Mac, live, as a town
 
-Status: research and plan only. Nothing here is built yet.
+Status: step 1 is built (0.13.0). The rest is a plan.
 
 ## The answer
 
@@ -356,7 +356,7 @@ Each step can ship alone. Budgets are for the whole app with the view open, data
 in % of one core, measured over 30 s on a calm Mac. `cargo test` must stay green, and each step
 gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
 
-**Step 1. Lights on.** The smallest step that feels alive.
+**Step 1. Lights on.** Done. The smallest step that feels alive.
 - *See:* every City building has one window per process, and windows light up as the
   processes really work. Hover says "7 of 24 awake".
 - *Data:* `PROC_PIDTASKALLINFO` and `proc_pid_rusage`, 2 a second; `ps` every 2 s for system processes.

@@ -116,8 +116,14 @@ pick Quit in its menu; the next time you open the app it comes back.
 Your Mac as a small live city. Each building is an app and its height is the
 app's memory: blue is in RAM, gray ("lights off") is compressed or swapped out.
 The green warehouses are its files on disk, and trucks on the road are real disk
-traffic (the legend says how much one truck carries). A roof light means it is
-using CPU. Apps under 20 MB are counted but not drawn.
+traffic (the legend says how much one truck carries). Apps under 20 MB are
+counted but not drawn.
+
+Every process has a window. It is lit while that process works: it used CPU in
+the last half second, and brighter means more. A dark window is a process that
+sleeps, and most do most of the time. The line at the top counts them all, macOS's
+own included. Those are checked every 2 seconds, because macOS tells less about
+them. Every building has the same ground floor, so small ones have windows too.
 
 - Click a building to open that app: one building per process. New processes
   rise, and ones that quit sink.
