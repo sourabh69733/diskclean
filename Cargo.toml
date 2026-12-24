@@ -20,11 +20,11 @@ eframe = { version = "0.38", optional = true }
 egui_extras = { version = "0.38", optional = true }
 egui_plot = { version = "0.39", optional = true }
 ratatui = "0.30"
-objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSFileManager", "NSGeometry", "NSURL", "NSString", "NSError"] }
-# Only for the time stamp of a key press (gui/journey.rs).
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSFileManager", "NSGeometry", "NSURL", "NSString", "NSError", "NSProcessInfo"] }
+# For the time stamp of a key press (gui/journey.rs) and app pictures (signs.rs).
 objc2 = { version = "0.6", optional = true }
 block2 = { version = "0.6", optional = true }
-objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "block2", "NSApplication", "NSEvent", "NSGraphicsContext", "NSResponder", "NSScreen"] }
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "block2", "NSApplication", "NSEvent", "NSGraphicsContext", "NSResponder", "NSScreen", "NSWorkspace", "NSRunningApplication", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics", "libc"] }
 global-hotkey = { version = "0.11", optional = true }
 tray-icon = { version = "0.28", optional = true }
 winit = { version = "0.30", optional = true }

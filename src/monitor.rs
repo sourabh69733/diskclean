@@ -702,7 +702,7 @@ fn nettop() -> HashMap<u32, (u64, u64)> {
 }
 
 /// Rows look like `apsd.382,7810,62579,`; the second sample holds the deltas.
-fn parse_nettop(out: &str) -> HashMap<u32, (u64, u64)> {
+pub fn parse_nettop(out: &str) -> HashMap<u32, (u64, u64)> {
     let last = out.rsplit(",bytes_in,bytes_out,").next().unwrap_or("");
     let mut m = HashMap::new();
     for l in last.lines() {

@@ -1,0 +1,28 @@
++-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x100000a01, !registered, !matched, active, busy 0, retain 6>
+    {
+      "IOUserClientCreator" = "pid 440, idle"
+      "IOUserClientEntitlements" = No
+    }
+
++-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x100000a02, !registered, !matched, active, busy 0, retain 6>
+    {
+      "AppUsage" = ({"API"="Metal","lastSubmittedTime"=55046012617583,"accumulatedGPUTime"=2420809932625},{"API"="Metal","lastSubmittedTime"=52594614528875,"accumulatedGPUTime"=374676583})
+      "IOUserClientCreator" = "pid 439, WindowServer"
+    }
+
++-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x100000a03, !registered, !matched, active, busy 0, retain 6>
+    {
+      "AppUsage" = ({"API"="Metal","lastSubmittedTime"=55046012617583,"accumulatedGPUTime"=972600167})
+      "IOUserClientCreator" = "pid 439, WindowServer"
+    }
+
++-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x100000a04, !registered, !matched, active, busy 0, retain 6>
+    {
+      "IOUserClientCreator" = "pid 717, MenuBarAgent"
+    }
+
++-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x100000a05, !registered, !matched, active, busy 0, retain 6>
+    {
+      "AppUsage" = ({"API"="Metal","lastSubmittedTime"=7948738093833,"accumulatedGPUTime"=16608291})
+      "IOUserClientCreator" = "pid 900, Example"
+    }
