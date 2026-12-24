@@ -29,6 +29,7 @@ pub(super) fn register_global(ctx: &egui::Context, hit: &Arc<AtomicBool>) -> Opt
 /// Shortcuts shown in the ⌘? window: (keys, what).
 const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘1 … ⌘0", "Switch view (⌘9 is Ask AI, ⌘0 is City)"),
+    ("⌘P", "Pointers: watch a program's memory; Space pauses it, → runs one line"),
     ("⌘F", "Filter apps and processes by name; in Ask AI, type a question"),
     ("Esc", "Leave the filter, clear it, close a popup, go up a folder in Browse, or leave a building in City"),
     ("↑  ↓", "Select a row in Apps, Processes or Browse"),
@@ -109,6 +110,9 @@ impl Gui {
                 self.set_view(VIEWS[i].0);
             }
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P)) {
+            self.set_view(View::Pointers);
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             if !matches!(self.view, View::Apps | View::Processes | View::Ask) {
                 self.set_view(View::Apps);
@@ -131,6 +135,14 @@ impl Gui {
                 });
             }
             return;
+        }
+        if self.view == View::Pointers && !self.paused {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+                self.pointers.toggle();
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+                self.pointers.step();
+            }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
             self.paused = !self.paused;

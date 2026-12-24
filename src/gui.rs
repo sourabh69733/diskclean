@@ -7,6 +7,7 @@ mod images;
 mod keys;
 mod lens;
 mod memmap;
+mod pointers;
 mod ask;
 pub use keys::global_key;
 
@@ -46,9 +47,10 @@ enum View {
     Disk,
     Ask,
     City,
+    Pointers,
 }
 
-const VIEWS: [(View, &str, &str); 10] = [
+const VIEWS: [(View, &str, &str); 11] = [
     (View::Overview, "◉", "Overview"),
     (View::History, "◷", "History"),
     (View::Apps, "▦", "Apps"),
@@ -59,6 +61,7 @@ const VIEWS: [(View, &str, &str); 10] = [
     (View::Disk, "▤", "Disk"),
     (View::Ask, "◇", "Ask AI"),
     (View::City, "◆", "City"),
+    (View::Pointers, "→", "Pointers"),
 ];
 
 
@@ -94,6 +97,7 @@ struct Gui {
     /// Open Clean page of one watched place.
     cleaner: Option<cleaner::Cleaner>,
     city: city::City,
+    pointers: pointers::Pointers,
     images: images::Images,
     /// Reload the image list once the running job ends.
     reload_images: bool,
@@ -142,7 +146,8 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("diskclean")
-            .with_inner_size([1240.0, 820.0])
+            // Test hook: DISKCLEAN_WIDTH=points tries a narrower window.
+            .with_inner_size([std::env::var("DISKCLEAN_WIDTH").ok().and_then(|w| w.parse().ok()).unwrap_or(1240.0), 820.0])
             .with_min_inner_size([920.0, 600.0]),
         ..Default::default()
     };
@@ -171,6 +176,7 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 explore: None,
                 cleaner: None,
                 city: city::City::default(),
+                pointers: pointers::Pointers::default(),
                 images: images::Images::default(),
                 reload_images: false,
                 sel_app: None,
@@ -197,6 +203,12 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                     g.city.enter(pid, "Main".into());
                 }
                 g.set_view(View::City);
+            }
+            // Test hook: DISKCLEAN_POINTERS=scene,steps per second (0 = full speed).
+            if let Some(p) = std::env::var("DISKCLEAN_POINTERS").ok().filter(|p| !p.is_empty()) {
+                let (scene, speed) = p.split_once(',').unwrap_or((&p, ""));
+                g.pointers.choose(scene.parse().unwrap_or(0), speed.parse().ok());
+                g.set_view(View::Pointers);
             }
             // Test hook: open the Clean page of a path.
             if let Some(p) = std::env::var("DISKCLEAN_CLEAN").ok().filter(|p| !p.is_empty()) {
@@ -430,16 +442,16 @@ fn save_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<()> {
 // ---------------------------------------------------------------- app
 
 impl eframe::App for Gui {
-    /// Test hook: with DISKCLEAN_SHOT, DISKCLEAN_INPUT="x,y;@x,y;esc" sends one
-    /// step every 1.5 s from second 3: a click, only a hover (@), or Escape.
+    /// Test hook: with DISKCLEAN_SHOT, DISKCLEAN_INPUT="x,y;@x,y;esc;Space" sends one
+    /// step every 1.5 s from second 3: a click, only a hover (@), or a key by name.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         let Some((_, start, _)) = &self.shot else { return };
         let due = (start.elapsed().as_secs_f32() - 3.0) / 1.5;
         let Ok(steps) = std::env::var("DISKCLEAN_INPUT") else { return };
         let Some(step) = steps.split(';').nth(self.shot_step).filter(|_| due >= self.shot_step as f32) else { return };
         self.shot_step += 1;
-        if step == "esc" {
-            raw.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        if let Some(key) = if step == "esc" { Some(egui::Key::Escape) } else { egui::Key::from_name(step) } {
+            raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
             return;
         }
         let Some((Ok(x), Ok(y))) = step.trim_start_matches('@').split_once(',').map(|(x, y)| (x.parse(), y.parse())) else { return };
@@ -505,6 +517,7 @@ impl eframe::App for Gui {
                     View::Disk => self.disk(ui, &slow),
                     View::Ask => self.ask_view(ui),
                     View::City => self.city(ui, &slow),
+                    View::Pointers => self.pointers(ui),
                 });
             });
         self.modals(ui.ctx());
@@ -537,7 +550,7 @@ impl Gui {
             let sel = self.view == v;
             let text = RichText::new(format!("{icon}   {name}")).size(15.0).color(if sel { Color32::WHITE } else { TEXT });
             let b = egui::Button::new(text)
-                .right_text(RichText::new(format!("⌘{}", (i + 1) % 10)).size(11.0).color(MUTED))
+                .right_text(RichText::new(if v == View::Pointers { "⌘P".into() } else { format!("⌘{}", (i + 1) % 10) }).size(11.0).color(MUTED))
                 .fill(if sel { Color32::from_rgb(40, 70, 95) } else { Color32::TRANSPARENT })
                 .stroke(Stroke::NONE)
                 .min_size(Vec2::new(ui.available_width(), 34.0));
