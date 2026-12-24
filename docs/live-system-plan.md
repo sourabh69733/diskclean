@@ -1,6 +1,6 @@
 # Plan: the whole Mac, live, as a town
 
-Status: step 1 is built (0.13.0). The rest is a plan.
+Status: steps 1 (0.13.0) and 2 (0.14.0) are built. The rest is a plan.
 
 ## The answer
 
@@ -365,10 +365,11 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   are 32-bit) or reused process ids give no spikes; no change means no repaint.
 - *Budget:* 10%, of which data 2%. Redraws at 15 frames.
 
-**Step 2. First journey: "I pressed a key".**
+**Step 2. First journey: "I pressed a key".** Built; the test with a child is still open.
 - *See:* press Space in the view and follow it from the keyboard to the screen in slow motion, with
   the real times of this press.
-- *Data:* the event's own time stamp, the time diskclean got it, the time its picture was handed over.
+- *Data:* the event's own time stamp, the time diskclean got it, the time its picture
+  was worked out, and the time the GPU was done with it.
 - *Files:* new `src/gui/journey.rs` (steps, badges, player), `src/gui.rs`, `src/gui/city.rs` (button).
 - *Test:* first check that the time stamps can be read; if not, start with "I saved a file", which is
   already measured. Times are in order and never negative; each step has a badge and a source.

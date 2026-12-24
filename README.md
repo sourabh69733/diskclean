@@ -130,6 +130,10 @@ them. Every building has the same ground floor, so small ones have windows too.
 - Click a process to go inside: its memory in address order, one square per
   block. Orange squares are in a region that just grew or shrank.
 - Click a warehouse to browse the folder. Esc goes back out.
+- **Follow a key press**: press Space and watch it travel from the keyboard to
+  the screen, slowed down. Three of the six steps show the real times of your
+  press; the others say that they are explained, not measured. diskclean
+  listens only for Space in its own window, and only while this page is open.
 
 It shows sizes and page states, never what is in the memory. macOS does not
 allow the inside view for system processes, and keeps some app folders private;
@@ -290,7 +294,7 @@ runs one tool by hand.
 | Return | Apps: show its processes · Browse: open the folder |
 | ⌘⌫ | Quit the selected app or process, or trash the selected item (asks first) |
 | ⌘R | Measure folders again, reload Docker images or history |
-| Space | Pause or resume updates |
+| Space | Pause or resume updates; a new press on the key press page |
 | ⌘W | Close the window |
 | ⌘? | Show this list in the app |
 | ⌃⌥D | From anywhere: open diskclean or bring it to the front |
