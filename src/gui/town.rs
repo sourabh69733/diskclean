@@ -4,7 +4,7 @@
 
 use super::stage::{hit, rgb, unit, Camera, Eye, Kind, Look, Scene, Shape, Thing, V3};
 use eframe::egui::{Pos2, Rect};
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, TAU};
 
 /// Distance between two lots, street included.
 pub const PITCH: f32 = 1.7;

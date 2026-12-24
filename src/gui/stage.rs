@@ -3,7 +3,7 @@
 //! this file knows nothing about processes.
 
 use eframe::{egui, egui_wgpu, wgpu};
-use egui::{pos2, vec2, Pos2, Rect};
+use egui::{vec2, Pos2, Rect};
 use std::sync::Arc;
 
 pub type V3 = [f32; 3];
@@ -60,7 +60,6 @@ pub enum Kind {
     Balloon = 15,
     // See-through from here.
     Beam = 20,
-    Shadow = 21,
     Ring = 22,
     Spot = 23,
     Ribbon = 24,
@@ -180,21 +179,6 @@ impl Look {
             fog: 0.0088,
             clouds: 0.45,
             lamps: 0.8,
-        }
-    }
-
-    pub fn studio() -> Look {
-        Look {
-            sun: unit([-0.45, 0.75, 0.35]),
-            sun_strength: 0.8,
-            sun_color: [0.75, 0.82, 1.0],
-            ambient: [0.16, 0.20, 0.28],
-            bounce: [0.04, 0.06, 0.07],
-            zenith: [0.012, 0.018, 0.035],
-            horizon: [0.020, 0.045, 0.070],
-            fog: 0.030,
-            clouds: 0.0,
-            lamps: 1.0,
         }
     }
 }
@@ -841,7 +825,7 @@ pub fn show(p: &egui::Painter, rect: Rect, scene: Scene) {
 /// Middle of the box in `rect`, for tests and pictures without a window.
 #[cfg(test)]
 pub fn screen(w: f32, h: f32) -> Rect {
-    Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))
+    Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(w, h))
 }
 
 #[cfg(test)]
@@ -933,7 +917,7 @@ pub mod tests {
         for (i, shape) in ALL.iter().enumerate() {
             s.add(*shape, Thing::new(if i % 2 == 0 { Kind::Tower } else { Kind::Metal }, [i as f32 - 2.5, 0.0, 0.0], [0.7, 1.5, 0.7], [0.8, 0.4, 0.2]).a([4.0, 0.0, 0.0, 0.3]));
         }
-        for (k, kind) in [Kind::Beam, Kind::Shadow, Kind::Ring, Kind::Spot, Kind::Ribbon, Kind::Picture, Kind::Chip, Kind::House, Kind::Warehouse, Kind::Board].into_iter().enumerate() {
+        for (k, kind) in [Kind::Beam, Kind::Ring, Kind::Spot, Kind::Ribbon, Kind::Picture, Kind::Chip, Kind::House, Kind::Warehouse, Kind::Board].into_iter().enumerate() {
             s.add(Shape::Box, Thing::new(kind, [k as f32 * 0.5 - 2.5, 0.05, 1.5], [0.4, 0.2, 0.4], [0.2, 0.6, 0.9]).glow(1.0).a([0.5; 4]));
         }
         let (full, _) = picture(&s, 320, 240).unwrap();
