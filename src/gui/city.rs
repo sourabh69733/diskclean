@@ -110,6 +110,8 @@ pub(super) struct City {
     live: Live,
     /// Open journey; it covers the city.
     pub journey: Option<journey::Journey>,
+    /// Open floor below the city: the chip.
+    pub machine: Option<machine::View>,
 }
 
 /// Brightness of a window for each level of work.
@@ -155,9 +157,9 @@ impl City {
         self.inside = Some((pid, name));
     }
 
-    /// Leaves the journey, the inside of a process, then the app. False when already at the top.
+    /// Leaves the journey or the machine, the inside of a process, then the app. False when already at the top.
     pub fn back(&mut self) -> bool {
-        if self.journey.take().is_some() {
+        if self.journey.take().is_some() || self.machine.take().is_some() {
             return true;
         }
         if self.inside.take().is_some() {
@@ -280,7 +282,7 @@ fn lot(slot: usize) -> (f32, f32) {
 
 /// Bytes one truck carries: the smallest round size that keeps the road under
 /// about 5 trucks a second.
-fn truck_size(rate: u64) -> u64 {
+pub(super) fn truck_size(rate: u64) -> u64 {
     [50 << 10, 500 << 10, 5 << 20, 50 << 20].into_iter().find(|u| rate / u <= 5).unwrap_or(500 << 20)
 }
 
@@ -496,6 +498,20 @@ impl Gui {
             return;
         }
 
+        if let Some(m) = &mut self.city.machine {
+            let mut leave = false;
+            ui.horizontal(|ui| {
+                leave = ui.button("↑ City").clicked();
+                ui.heading(RichText::new("The machine under the city").strong());
+                muted(ui, "what the chip itself is doing right now");
+            });
+            m.show(ui, live, self.mon.snap.mem_used, self.mon.snap.mem_total);
+            if leave {
+                self.city.machine = None;
+            }
+            return;
+        }
+
         let mut open: Option<Option<String>> = None;
         ui.horizontal(|ui| {
             if self.city.app.is_some() && ui.button(if self.city.inside.is_some() { "← City" } else { "← Whole Mac" }).clicked() {
@@ -519,6 +535,9 @@ impl Gui {
                         }
                     }
                 });
+                if self.city.app.is_none() && ui.button("↓ The machine").on_hover_text("Go down to the chip: its workers, its desk and the traffic between them").clicked() {
+                    self.city.machine = Some(machine::View::default());
+                }
                 if self.city.app.is_none() && ui.button("▶ Follow a key press").on_hover_text("What happens between your finger and the screen").clicked() {
                     self.city.journey = Some(journey::Journey::open());
                 }

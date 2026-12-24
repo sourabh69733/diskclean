@@ -407,7 +407,7 @@ fn at(t: f32) -> (usize, f32) {
 
 /// Picture of a place, about 120 points wide. `on` goes from 0 (nothing
 /// happened yet) to 1 (its work is done).
-fn art(p: &egui::Painter, i: usize, c: Pos2, u: f32, on: f32) {
+pub(super) fn art(p: &egui::Painter, i: usize, c: Pos2, u: f32, on: f32) {
     let q = |x: f32, y: f32| c + vec2(x, y) * u;
     let block = |x: f32, y: f32, w: f32, h: f32, round: u8, color: Color32| {
         p.rect_filled(Rect::from_min_size(q(x, y), vec2(w, h) * u), CornerRadius::same(round), color);

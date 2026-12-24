@@ -6,6 +6,7 @@ mod explore;
 mod images;
 mod journey;
 mod keys;
+mod machine;
 mod lens;
 mod memmap;
 mod pointers;
@@ -208,6 +209,11 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
             // Test hook: open the key press journey.
             if std::env::var_os("DISKCLEAN_JOURNEY").is_some() {
                 g.city.journey = Some(journey::Journey::open());
+                g.set_view(View::City);
+            }
+            // Test hook: open the machine under the city.
+            if std::env::var_os("DISKCLEAN_MACHINE").is_some() {
+                g.city.machine = Some(machine::View::default());
                 g.set_view(View::City);
             }
             // Test hook: DISKCLEAN_POINTERS=scene,steps per second (0 = full speed).
