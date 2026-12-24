@@ -303,6 +303,16 @@ mod tests {
         all
     }
 
+    /// Until all are through, however slow a busy Mac is, and a little longer.
+    fn collect_all(w: &mut Watch, kids: std::thread::JoinHandle<Vec<u32>>) -> (Vec<Move>, Vec<u32>) {
+        let mut all = Vec::new();
+        while !kids.is_finished() {
+            all.extend(collect(w, 0.1));
+        }
+        all.extend(collect(w, 0.8));
+        (all, kids.join().unwrap())
+    }
+
     #[test]
     fn short_programs_are_seen_with_their_parent() {
         let mut w = Watch::open().unwrap();
@@ -316,8 +326,7 @@ mod tests {
                 })
                 .collect::<Vec<u32>>()
         });
-        let all = collect(&mut w, 2.0);
-        let kids = kids.join().unwrap();
+        let (all, kids) = collect_all(&mut w, kids);
         let mine: Vec<&Move> = all.iter().filter(|m| m.kind != Kind::Out && kids.contains(&m.who.pid) && m.by.pid == std::process::id()).collect();
         assert_eq!(mine.len(), 40, "each once, with the right parent");
         // On a busy Mac one may live long enough to be told as two news.
@@ -339,8 +348,7 @@ mod tests {
                 })
                 .collect::<Vec<u32>>()
         });
-        let all = collect(&mut w, 1.5);
-        let kids = kids.join().unwrap();
+        let (all, kids) = collect_all(&mut w, kids);
         let names: Vec<&str> = all.iter().filter(|m| m.kind != Kind::Out && kids.contains(&m.who.pid)).map(|m| m.who.name.as_str()).collect();
         assert_eq!(names, ["sleep"; 15]);
     }

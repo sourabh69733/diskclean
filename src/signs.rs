@@ -80,6 +80,13 @@ pub fn heat() -> u8 {
     p.thermalState().0.clamp(0, 3) as u8
 }
 
+/// True when motion is turned off in the settings of macOS (Accessibility).
+pub fn calm() -> bool {
+    let w = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    // SAFETY: a property of NSWorkspace that takes nothing and gives a BOOL.
+    unsafe { objc2::msg_send![&*w, accessibilityDisplayShouldReduceMotion] }
+}
+
 /// Process of the app in front. Only from the main thread.
 pub fn front() -> Option<u32> {
     let a = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;

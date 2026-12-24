@@ -268,6 +268,9 @@ impl Town {
     }
 
     pub fn truck(&mut self, slot: usize, out: bool) {
+        if super::stage::still() {
+            return;
+        }
         let from = self.plan.lot(slot);
         let i = (0..4).min_by(|a, b| (self.plan.depot(*a)[0] - from[0]).abs().total_cmp(&(self.plan.depot(*b)[0] - from[0]).abs())).unwrap_or(0);
         let to = self.plan.depot(i);
@@ -280,6 +283,9 @@ impl Town {
     /// Somebody walks. When it is crowded, or several go the same way at the
     /// same moment, they go as one group.
     pub fn walk(&mut self, from: P2, to: P2, comes: bool, color: V3, label: &str) {
+        if super::stage::still() {
+            return;
+        }
         let walkers = self.movers.iter().filter(|m| matches!(m.who, Who::Walker(_))).count();
         let same = |m: &&mut Mover| m.who == Who::Walker(comes) && m.way == (from, to) && m.gone < 0.5;
         if let Some(m) = self.movers.iter_mut().find(same) {
@@ -306,6 +312,9 @@ impl Town {
     }
 
     pub fn balloon(&mut self, at: P2, top: f32, up: bool) {
+        if super::stage::still() {
+            return;
+        }
         // Next to each other, not inside each other.
         let n = self.balloons.len() as u32;
         let off = [(dice(n, 3) - 0.5) * 0.9, (dice(n, 4) - 0.5) * 0.9];
@@ -314,7 +323,9 @@ impl Town {
 
     /// Moves everything on. True while something moves.
     pub fn step(&mut self, dt: f32) -> bool {
-        self.time += dt;
+        if !super::stage::still() {
+            self.time += dt;
+        }
         for m in &mut self.movers {
             // A long way takes little longer than a short one.
             let speed = match m.who {

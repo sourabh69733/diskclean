@@ -156,6 +156,13 @@ pub(super) struct City {
     dive: Option<(f32, Dest)>,
     /// Light: 0 as outside, then day, evening, night.
     sky: u8,
+    /// Big words, few labels.
+    pub kid: bool,
+    /// The panel that says what is real is open.
+    pub facts: bool,
+    /// Stop of the guided tour, and since when.
+    tour: Option<(usize, Instant)>,
+    calm: Option<Instant>,
     /// Open journey; it covers the city.
     pub journey: Option<journey::Journey>,
     /// Open floor below the city: the chip.
@@ -291,12 +298,20 @@ impl City {
         self.inside = None;
     }
 
+    pub fn start_tour(&mut self, stop: usize) {
+        self.tour = Some((stop, Instant::now()));
+    }
+
     pub fn enter(&mut self, pid: u32, name: String) {
         self.inside = Some((pid, name));
     }
 
     /// Leaves the journey or the machine, the inside of a process, then the app. False when already at the top.
     pub fn back(&mut self) -> bool {
+        if self.tour.take().is_some() {
+            self.town.camera.goal = self.town.home;
+            return true;
+        }
         if self.journey.take().is_some() || self.machine.take().is_some() {
             return true;
         }
@@ -755,10 +770,23 @@ pub(super) fn tag(p: &egui::Painter, at: Pos2, text: &str, size: f32, ink: Color
     Some(r)
 }
 
+/// The button that opens the panel about what is real.
+fn real(ui: &mut Ui, open: &mut bool) {
+    if ui.button("?").on_hover_text("What is real here, and how diskclean knows it").clicked() {
+        *open = !*open;
+    }
+}
+
 impl Gui {
     pub(super) fn city(&mut self, ui: &mut Ui, slow: &Slow) {
         let ctx = ui.ctx().clone();
         let live = !self.paused && !self.mon.wants.idle.load(Relaxed);
+        if self.city.calm.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.city.calm = Some(Instant::now());
+            // Test hook: DISKCLEAN_STILL.
+            stage::set_still(signs::calm() || std::env::var_os("DISKCLEAN_STILL").is_some());
+        }
+        facts::window(&ctx, &mut self.city.facts);
         let esc = !self.modal_open() && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if esc {
             self.city.back();
@@ -798,6 +826,7 @@ impl Gui {
                 leave = ui.button("↑ City").clicked();
                 ui.heading(RichText::new("The machine under the city").strong());
                 muted(ui, "what the chip itself is doing right now");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| real(ui, &mut self.city.facts));
             });
             m.show(ui, live, self.mon.snap.mem_used, self.mon.snap.mem_total);
             if leave {
@@ -818,8 +847,9 @@ impl Gui {
             };
             ui.heading(RichText::new(title).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                real(ui, &mut self.city.facts);
                 let cur = self.city.app.clone().unwrap_or_else(|| "Whole Mac".into());
-                egui::ComboBox::from_id_salt("city-app").width(190.0).selected_text(cur).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("city-app").width(150.0).selected_text(cut(&cur)).show_ui(ui, |ui| {
                     if ui.selectable_label(self.city.app.is_none(), "Whole Mac").clicked() {
                         open = Some(None);
                     }
@@ -830,13 +860,17 @@ impl Gui {
                     }
                 });
                 if self.city.inside.is_none() {
-                    let name = ["Light: as outside", "Light: day", "Light: evening", "Light: night"][self.city.sky as usize % 4];
+                    let name = ["☀ as outside", "☀ day", "☀ evening", "☀ night"][self.city.sky as usize % 4];
                     if ui.button(name).on_hover_text("The town has the time of day that you have. Click to choose another light.").clicked() {
                         self.city.sky = (self.city.sky + 1) % 4;
                     }
                 }
+                ui.toggle_value(&mut self.city.kid, "Kids").on_hover_text("Big words and few labels");
                 if self.city.app.is_none() && ui.button("↓ The machine").on_hover_text("Go down to the chip: its workers, its desk and the traffic between them").clicked() {
                     self.city.machine = Some(machine::View::default());
+                }
+                if self.city.app.is_none() && ui.button("▶ Tour").on_hover_text("What is happening? A walk through the city, with what is going on right now").clicked() {
+                    self.city.start_tour(0);
                 }
                 if self.city.app.is_none() && ui.button("▶ Journeys").on_hover_text("Follow a key press, a saved file or a new program on its way through the Mac").clicked() {
                     self.city.journey = Some(journey::Journey::open(journey::Tale::Key));
@@ -851,7 +885,8 @@ impl Gui {
             let by = proc.map_or(0, |p| p.ppid);
             let by = if by <= 1 { HALL.to_string() } else { self.mon.snap.procs.iter().find(|p| p.pid == by).map_or("a program that is gone".into(), |p| p.name.clone()) };
             let name = self.city.inside.as_ref().map_or(String::new(), |i| i.1.clone());
-            self.city.room.show(ui, pid, &name, proc, &by, live);
+            let kid = self.city.kid;
+            self.city.room.show(ui, pid, &name, proc, &by, live, kid);
             return;
         }
         self.city_collect(&ctx, live);
@@ -961,6 +996,8 @@ impl Gui {
         let see = |at: stage::V3| camera.project(rect, at).map(|q| q.0);
         let mut used: Vec<Rect> = Vec::new();
         let white = Color32::from_rgb(240, 243, 250);
+        let few = c.kid || c.tour.is_some();
+        let big = if few { 16.0 } else { 12.0 };
         if c.dive.is_none() {
             let head = |b: &Block| {
                 let at = c.town.plan.lot(b.slot);
@@ -969,10 +1006,10 @@ impl Gui {
             let mut tall: Vec<(usize, &Block)> = blocks.iter().enumerate().filter(|(i, _)| !c.towers[*i].gone).collect();
             tall.sort_by(|a, b| b.1.share.total_cmp(&a.1.share));
             tall.sort_by_key(|(i, b)| (hot != Some(Pick::Tower(*i)), !b.hall));
-            for (_, b) in tall.iter().take(if c.app.is_some() { 14 } else { 16 }) {
+            for (_, b) in tall.iter().take(if few { 6 } else if c.app.is_some() { 14 } else { 16 }) {
                 if let Some(q) = see(head(b)) {
                     let text = if c.towers.iter().any(|t| t.slot == b.slot && front(t)) { format!("{} (in front)", b.name) } else { b.name.to_string() };
-                    tag(&p, q, &text, 12.0, white, &mut used);
+                    tag(&p, q, &text, big, white, &mut used);
                 }
             }
             for (o, how, n) in friends.iter().take(10) {
@@ -985,16 +1022,16 @@ impl Gui {
                 let at = c.town.plan.square();
                 if let Some(q) = see([at[0], 1.8, at[1]]) {
                     let more = if b.charging { ", charging" } else if b.on_ac { ", plugged in" } else { "" };
-                    tag(&p, q, &format!("Battery {}%{more}", b.percent), 11.5, Color32::from_rgb(150, 255, 170), &mut used);
+                    tag(&p, q, &format!("Battery {}%{more}", b.percent), big - 0.5, Color32::from_rgb(150, 255, 170), &mut used);
                 }
             }
-            for (i, s) in stores.iter().flatten().take(4).enumerate() {
+            for (i, s) in stores.iter().flatten().take(if few { 0 } else { 4 }).enumerate() {
                 let at = c.town.plan.depot(i);
                 if let Some(q) = see([at[0], town::depot_height(&depots[i]) + 0.35, at[1]]) {
                     tag(&p, q, &format!("{}  {}", cut(&s.name), s.bytes.map_or("locked".into(), size)), 11.5, Color32::from_rgb(150, 230, 205), &mut used);
                 }
             }
-            for m in c.town.movers.iter().filter(|m| matches!(m.who, town::Who::Walker(_))) {
+            for m in c.town.movers.iter().filter(|m| !few && matches!(m.who, town::Who::Walker(_))) {
                 let text = if m.many > 1 { format!("+{}", m.many) } else { m.label.clone() };
                 if let Some(q) = see(c.town.place(m)).filter(|_| !text.is_empty()) {
                     tag(&p, q, &cut(&text), 11.0, if m.who == town::Who::Walker(true) { Color32::from_rgb(150, 255, 170) } else { Color32::from_rgb(255, 170, 150) }, &mut used);
@@ -1038,6 +1075,13 @@ impl Gui {
         if c.hidden.0 > 0 {
             lines.push((format!("{} more without a house ({})", c.hidden.0, size(c.hidden.1)), 12.5, MUTED));
         }
+        if few {
+            let n = if c.app.is_some() { (here_awake, here_all) } else { (all_awake, all) };
+            lines = vec![(format!("{} programs work right now, {} are asleep", n.0, n.1.saturating_sub(n.0)), 22.0, LIT)];
+        }
+        if stage::still() {
+            lines.push(("Still version: motion is turned off in macOS".into(), 12.5, MUTED));
+        }
         let mut y = rect.top() + 12.0;
         for (t, s, ink) in lines {
             let gal = p.layout_no_wrap(t, FontId::proportional(s), ink);
@@ -1046,8 +1090,8 @@ impl Gui {
             y = r.bottom() + 4.0;
             p.galley(r.min, gal, ink);
         }
-        if let Some(t) = line {
-            tag(&p, rect.center_bottom() - Vec2::new(0.0, 38.0), &t, 17.0, white, &mut Vec::new());
+        if let Some(t) = line.filter(|_| c.tour.is_none()) {
+            tag(&p, rect.center_bottom() - Vec2::new(0.0, 38.0), &t, if few { 22.0 } else { 17.0 }, white, &mut Vec::new());
         }
         // Key of the picture, along the bottom.
         let keys = [
@@ -1059,7 +1103,10 @@ impl Gui {
             (white, format!("balloon = {} of network", size(parcel))),
             (Color32::from_rgb(150, 200, 255), "beam = draws with the GPU".into()),
         ];
-        let gals: Vec<_> = keys.iter().map(|(c, t)| (*c, p.layout_no_wrap(t.clone(), FontId::proportional(11.5), white))).collect();
+        let kids = [(LIT, "light on = somebody works".to_string()), (OUT, "truck = files".into()), (INN, "balloon = internet".into()), (GREEN, "people = programs that come and go".into())];
+        let keys = if few { &kids[..] } else { &keys[..] };
+        let small = if few { 14.0 } else { 11.5 };
+        let gals: Vec<_> = keys.iter().map(|(c, t)| (*c, p.layout_no_wrap(t.clone(), FontId::proportional(small), white))).collect();
         let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 26.0), rect.max);
         p.rect_filled(bar, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(12, 14, 24, 150));
         let mut x = bar.left() + 12.0;
@@ -1073,7 +1120,82 @@ impl Gui {
             x += w + 30.0;
         }
 
+        // The guided tour: what is there right now, one thing after the other.
+        if let Some((at, since)) = c.tour {
+            let mut stops: Vec<(Option<stage::Eye>, String, String)> = Vec::new();
+            let near = |x: f32, y: f32, z: f32, dist: f32| Some(stage::Eye { target: [x, y, z], yaw: 0.5, pitch: 0.24, dist });
+            let house = |i: usize| {
+                let (at, h) = (c.town.plan.lot(c.towers[i].slot), blocks[i].size().1);
+                near(at[0], h * 0.42, at[1], 4.5 + h * 1.6)
+            };
+            let open = |hall: bool| c.towers.iter().enumerate().filter(move |(_, t)| !t.gone && (t.load.key == HALL) == hall);
+            stops.push((Some(c.town.home), "This is your Mac, right now".into(), format!("Every building is an app. {all} programs live here. {all_awake} of them are working, the others are asleep.")));
+            let first = open(false).max_by_key(|(_, t)| t.load.mem);
+            if let Some((i, t)) = first {
+                stops.push((house(i), format!("{} has the tallest tower", t.load.name), format!("Tall means it needs a lot of memory: {}. A lit window means somebody in there works right now.", size(t.load.mem))));
+            }
+            if let Some((i, t)) = open(false).filter(|(i, _)| first.is_none_or(|f| f.0 != *i)).max_by(|a, b| a.1.load.cpu.total_cmp(&b.1.load.cpu)) {
+                stops.push((house(i), format!("{} works the hardest of the others", t.load.name), format!("{} of its {} programs are awake. Click a tower later to fly in and see them.", awake(&t.load), t.load.pids.len())));
+            }
+            if let Some((i, t)) = open(true).next() {
+                stops.push((house(i), "The town hall is macOS itself".into(), format!("{} small helpers look after the screen, the sound, the network and everything else, so the apps do not have to.", t.load.pids.len())));
+            }
+            let gate = c.town.plan.gate();
+            stops.push((near(gate[0] * 0.75, 0.5, gate[1] * 0.75, 7.5), "Programs come and go".into(), format!("When a program starts, somebody walks in. When it quits, they go home. In the last 10 seconds {came} came and {went} left.")));
+            if !depots.is_empty() {
+                let at = c.town.plan.depot(1);
+                stops.push((near(at[0], 0.4, at[1], 6.5), "Files live in the warehouses".into(), format!("Trucks bring them to the apps and back. One truck carries {}. Right now: {}.", size(unit), traffic(read, write))));
+            }
+            stops.push((Some(stage::Eye { target: [0.0, 3.4, 0.0], pitch: 0.16, ..c.town.home }), "Balloons fly to the internet".into(), format!("Blue ones arrive, orange ones leave. Right now {} travel. One balloon carries {}.", rate(c.flow as u64), size(parcel))));
+            if let Some(b) = battery {
+                let at = c.town.plan.square();
+                let state = if b.charging { "It is being filled." } else if b.on_ac { "The Mac is plugged in." } else { "The Mac lives from it now." };
+                stops.push((near(at[0], 0.8, at[1], 5.5), "The glass tank is the battery".into(), format!("It is {}% full. {state}", b.percent)));
+            }
+            stops.push((Some(c.town.home), "Now look around yourself".into(), "Drag to turn, scroll to come closer, click a building to go in. All of this is real and happens now.".into()));
+            let at = at.min(stops.len() - 1);
+            let last = at + 1 == stops.len();
+            let (eye, title, words) = &stops[at];
+            if let Some(e) = eye.filter(|_| !resp.dragged() && since.elapsed().as_secs_f32() < 1.5) {
+                c.town.camera.goal = e;
+            }
+            let wide = (rect.width() - 60.0).min(720.0);
+            let center = |text: &str, size: f32, ink: Color32| {
+                let mut job = egui::text::LayoutJob::simple(text.into(), FontId::proportional(size), ink, wide);
+                job.halign = egui::Align::Center;
+                ctx.fonts_mut(|f| f.layout_job(job))
+            };
+            let (a, b) = (center(title, 28.0, Color32::WHITE), center(words, 19.0, TEXT));
+            let h = a.size().y + b.size().y.max(50.0) + 74.0;
+            let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - h / 2.0 - 36.0), Vec2::new(wide + 40.0, h));
+            p.rect_filled(r, CornerRadius::same(12), Color32::from_rgba_unmultiplied(10, 12, 20, 210));
+            let y = r.top() + 12.0;
+            let below = y + a.size().y + 8.0;
+            p.galley(pos2(r.center().x, y), a, TEXT);
+            p.galley(pos2(r.center().x, below), b, TEXT);
+            for k in 0..stops.len() {
+                let x = r.center().x + (k as f32 - (stops.len() as f32 - 1.0) / 2.0) * 14.0;
+                p.circle_filled(pos2(x, r.bottom() - 24.0), if k == at { 5.0 } else { 3.0 }, if k == at { LIT } else { MUTED });
+            }
+            let mut button = |x: f32, text: &str| ui.put(Rect::from_center_size(pos2(x, r.bottom() - 24.0), Vec2::new(92.0, 30.0)), egui::Button::new(RichText::new(text).size(15.0))).clicked();
+            if at > 0 && button(r.left() + 62.0, "← Back") {
+                c.tour = Some((at - 1, now));
+            } else if button(r.right() - 62.0, if last { "Done" } else { "Next →" }) {
+                c.tour = (!last).then_some((at + 1, now));
+                if last {
+                    c.town.camera.goal = c.town.home;
+                }
+            } else if !last && since.elapsed() > Duration::from_secs(9) {
+                c.tour = Some((at + 1, now));
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         let about = |l: &Load| {
+            if few {
+                let n = awake(l);
+                let what = if n == 0 { "Everybody in there is asleep".into() } else if l.pid.is_some() { "Works right now".into() } else { format!("{n} of {} work right now", l.pids.len()) };
+                return format!("{}\n{what}\nTakes {} of space\nClick to go in", l.name, size(l.mem));
+            }
             let mut s = format!("{}{}\n{}, {} compressed or swapped\n{:.0}% CPU", l.name, l.pid.map_or(String::new(), |p| format!(" ({p})")), size(l.mem), size(l.dark), l.cpu);
             let n = awake(l);
             s += &match (l.pid, n) {

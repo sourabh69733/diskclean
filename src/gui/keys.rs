@@ -36,7 +36,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Return", "Apps: show its processes · Browse: open the folder"),
     ("⌘⌫", "Quit the selected app or process, or move the selected item to the Trash (asks first)"),
     ("⌘R", "Refresh: measure folders again, reload Docker images or history"),
-    ("Space", "Pause or resume updates; a new press on the key press page"),
+    ("Space", "Pause or resume updates; do it again on a journey"),
     ("⌘W", "Close the window"),
     ("⌘?", "Show this list"),
     ("⌃⌥D", "From anywhere: open diskclean or bring it to the front"),

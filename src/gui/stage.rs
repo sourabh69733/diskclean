@@ -219,6 +219,17 @@ impl Eye {
 
 const HALF_FOV: f32 = 0.36;
 
+/// Nothing travels or turns: motion is off in macOS.
+static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn still() -> bool {
+    STILL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_still(on: bool) {
+    STILL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The eye that looks at the stage, and how the mouse moves it.
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
@@ -261,7 +272,7 @@ impl Camera {
 
     /// Eases to where it should be. True while it moves.
     pub fn glide(&mut self, dt: f32) -> bool {
-        if self.now.near(self.goal) {
+        if still() || self.now.near(self.goal) {
             self.now = self.goal;
             return false;
         }

@@ -389,7 +389,8 @@ impl Journey {
         if let Some(i) = self.held {
             return Some((i, 1.0));
         }
-        Some(at(t, self.steps().len()))
+        let (i, k) = at(t, self.steps().len());
+        Some((i, if stage::still() { 1.0 } else { k }))
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
@@ -423,7 +424,9 @@ impl Journey {
         let clock = Instant::now();
         let dt = self.frame.map_or(0.0, |t| clock.duration_since(t).as_secs_f32().min(0.1));
         self.frame = Some(clock);
-        self.time += dt;
+        if !stage::still() {
+            self.time += dt;
+        }
         let steps = self.steps();
         let at = now.map(|n| n.0);
         if self.seen != at {

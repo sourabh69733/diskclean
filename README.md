@@ -113,36 +113,43 @@ pick Quit in its menu; the next time you open the app it comes back.
 
 ## City view (⌘0)
 
-Your Mac as a small live city. Each building is an app and its height is the
-app's memory: blue is in RAM, gray ("lights off") is compressed or swapped out.
-The green warehouses are its files on disk, and trucks on the road are real disk
-traffic (the legend says how much one truck carries). Apps under 20 MB are
-counted but not drawn.
+Your Mac as a small 3D city that is alive because the Mac is. Nothing moves
+unless something really happened; the **?** button lists what each thing stands
+for, where the number comes from, and what cannot be seen.
 
-Every process has a window. It is lit while that process works: it used CPU in
-the last half second, and brighter means more. A dark window is a process that
-sleeps, and most do most of the time. The line at the top counts them all, macOS's
-own included. Those are checked every 2 seconds, because macOS tells less about
-them. Every building has the same ground floor, so small ones have windows too.
+- **Buildings** are apps, as tall as the memory they use, with their icon on the
+  wall. The many small programs of macOS share the town hall. Every process has
+  a window, lit while it works. Closed shutters are compressed or swapped memory.
+- **People** walk in when a program starts and home when it quits, as macOS
+  reports it. **Trucks** carry files from and to the warehouses, **balloons**
+  fly to and from the internet. The legend says how much one carries.
+- **Signs**: a beam for an app that draws with the GPU, notes for one that plays
+  sound, a flag on the one in front, a glass tank for the battery. The sky has
+  your time of day, and turns red when the Mac is hot.
+- **Point** at a building to see lights to the ones it is connected with, and
+  who started it. **Click** to fly in: first the app with one building per
+  process, then the process as a workshop.
+- **The workshop**: each thread has a desk, with the lamp on while it works. Open
+  files stand on the shelf, and pages fly when one is read or written. The back
+  wall is the memory, one tile per block; orange has just changed.
+- **The machine**: the chip on its board, with its cores, GPU, memory, SSD and
+  screen, and the traffic between them from the chip's own counters. No password
+  needed, but the counters are private to macOS: one that an update removes
+  shows "not readable".
+- **Journeys** follow one thing slowly, step by step: a key press, a saved file,
+  a started program, and data fetched from near and far. Each step says whether
+  it was measured just now or is only explained. The tests are small, run only
+  when you ask, and remove their files. diskclean listens only for Space in its
+  own window, and only on that page.
+- **Tour** walks you through what is going on right now. **Kids** shows big words
+  and few labels.
 
-- Click a building to open that app: one building per process. New processes
-  rise, and ones that quit sink.
-- Click a process to go inside: its memory in address order, one square per
-  block. Orange squares are in a region that just grew or shrank.
-- Click a warehouse to browse the folder. Esc goes back out.
-- **The machine**, one floor below: the chip's fast and calm cores as workers,
-  memory as the desk they share, the GPU as a painter, the SSD as a warehouse,
-  and the devices that interrupt them. Carts, trucks and hammers move as fast
-  as the chip's own counters say. No password needed, but the counters are
-  private to macOS: one that an update removes shows "not readable".
-- **Follow a key press**: press Space and watch it travel from the keyboard to
-  the screen, slowed down. Three of the six steps show the real times of your
-  press; the others say that they are explained, not measured. diskclean
-  listens only for Space in its own window, and only while this page is open.
+Drag to turn, scroll to come closer, Esc to go back out. With Reduce Motion on in
+macOS, nothing travels and the numbers stay.
 
-It shows sizes and page states, never what is in the memory. macOS does not
-allow the inside view for system processes, and keeps some app folders private;
-those are shown as locked. Memory and disk have separate height scales.
+It shows sizes, times and names, never what is in the memory or in a file. macOS
+does not allow a look inside its own processes, and keeps some app folders
+private; those are shown as locked. Memory and disk have separate height scales.
 
 ## Pointers view (⌘P)
 

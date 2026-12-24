@@ -1,6 +1,6 @@
 [package]
 name = "diskclean"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2021"
 description = "See where disk space goes on macOS and clean it safely"
 default-run = "diskclean"

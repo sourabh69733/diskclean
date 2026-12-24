@@ -330,7 +330,7 @@ impl View {
             c.at += dt / TRIP;
         }
         self.carts.retain(|c| c.at < 1.0);
-        for (road, r) in rates.iter().enumerate() {
+        for (road, r) in rates.iter().enumerate().filter(|_| !stage::still()) {
             self.due[road] += r * dt;
             while self.due[road] >= 1.0 {
                 self.due[road] -= 1.0;
@@ -374,7 +374,7 @@ impl View {
             [0, 1].map(|i| o.lines().find_map(|l| l.strip_prefix(&format!("hw.perflevel{i}.l2cachesize: "))?.trim().parse().ok()))
         });
 
-        if live {
+        if live && !stage::still() {
             self.time += dt;
         }
         if self.camera.glide(dt) {

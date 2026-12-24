@@ -4,6 +4,7 @@ mod city;
 mod cleaner;
 mod explore;
 mod images;
+mod facts;
 mod inside;
 mod journey;
 mod keys;
@@ -220,6 +221,12 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 j.go(&cc.egui_ctx);
                 g.city.journey = Some(j);
                 g.set_view(View::City);
+            }
+            // Test hooks: the city for kids, the panel about what is real, the tour.
+            g.city.kid = std::env::var_os("DISKCLEAN_KID").is_some();
+            g.city.facts = std::env::var_os("DISKCLEAN_FACTS").is_some();
+            if let Some(n) = std::env::var("DISKCLEAN_TOUR").ok().and_then(|n| n.parse().ok()) {
+                g.city.start_tour(n);
             }
             // Test hook: open the machine under the city.
             if std::env::var_os("DISKCLEAN_MACHINE").is_some() {

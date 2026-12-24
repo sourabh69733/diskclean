@@ -271,7 +271,7 @@ impl Room {
         desks.chain(books).chain(tiles).filter_map(|(s, d)| Some((s, d?))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0)
     }
 
-    pub fn show(&mut self, ui: &mut Ui, pid: u32, name: &str, proc: Option<&Proc>, by: &str, live: bool) {
+    pub fn show(&mut self, ui: &mut Ui, pid: u32, name: &str, proc: Option<&Proc>, by: &str, live: bool, kid: bool) {
         if self.of != pid {
             *self = Room { of: pid, flat: self.flat, ..Room::default() };
         }
@@ -328,7 +328,7 @@ impl Room {
             busy |= ease(x, f.doing != Doing::Open);
         }
         busy |= cells.iter().any(|c| c.1 > 0.0);
-        if live {
+        if live && !stage::still() {
             self.time += dt;
         }
         if self.camera.glide(dt) || (busy && live) {
@@ -394,6 +394,10 @@ impl Room {
         if !out.is_empty() {
             lines.push((format!("Not drawn: {}", out.join(", ")), 12.0, MUTED));
         }
+        if kid {
+            lines.truncate(if job(&proc.name, name).is_some() { 2 } else { 1 });
+            lines.push((format!("{awake} of {threads} workers are busy"), 15.0, TEXT));
+        }
         let gals: Vec<_> = lines.into_iter().map(|(t, s, c)| (p.layout(t, FontId::proportional(s), c, 330.0), c)).collect();
         let (w, h) = gals.iter().fold((0.0f32, 0.0), |s, (g, _)| (s.0.max(g.size().x), s.1 + g.size().y + 4.0));
         let card = Rect::from_min_size(rect.min + Vec2::new(12.0, 12.0), Vec2::new(w + 24.0, h + 14.0));
@@ -405,7 +409,11 @@ impl Room {
             y += step;
         }
         let keys = "blue tile = written by the app · grey = untouched code and files · purple = packed away · orange = just changed";
-        city::tag(&p, rect.center_bottom() - Vec2::new(0.0, 8.0), keys, 11.5, TEXT, &mut Vec::new());
+        if kid {
+            city::tag(&p, rect.center_bottom() - Vec2::new(0.0, 12.0), "Lamp on = busy    Head down = asleep    Orange = just changed", 16.0, TEXT, &mut Vec::new());
+        } else {
+            city::tag(&p, rect.center_bottom() - Vec2::new(0.0, 8.0), keys, 11.5, TEXT, &mut Vec::new());
+        }
         let flat = ui.put(Rect::from_min_size(rect.right_top() + Vec2::new(-150.0, 12.0), Vec2::new(138.0, 26.0)), egui::Button::new("Flat memory map"));
         if flat.clicked() {
             self.flat = true;

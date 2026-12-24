@@ -1,6 +1,12 @@
 # Plan: the whole Mac, live, as a town
 
-Status: steps 1 (0.13.0), 2 (0.14.0) and 3 (0.15.0) are built. The rest is a plan.
+Status: all 11 steps are built (0.16.0). Still open: the tries with a child in steps 2 and 11.
+
+One thing changed on the way: the first pictures were flat and looked boring. The town,
+the machine, the inside of a process and the journeys are now drawn in 3D by a small
+renderer of our own on the GPU (`src/gui/stage.rs`), inside the egui window. Section 5
+argued against that for speed only; it is there for the looks. What was measured
+with it is at the end of section 5.
 
 ## The answer
 
@@ -388,7 +394,7 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   or renamed counter hides its part with a note and nothing else breaks.
 - *Budget:* 14%, of which data 2.5%.
 
-**Step 4. Moving in, moving out.**
+**Step 4. Moving in, moving out.** Built.
 - *See:* new processes walk out of their parent's house, and ones that quit leave. A one-line
   ticker says what happened in plain words.
 - *Data:* `kqueue` fork and exit events, then a process list. Many at once become one group ("+30").
@@ -397,7 +403,7 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   1,000 fake events stays under the figure limit.
 - *Budget:* 13%, of which data 2.5%. At most 20 frames, as City now, until step 5.
 
-**Step 5. One mesh, one town.**
+**Step 5. One mesh, one town.** Built, in 3D.
 - *See:* the new whole-Mac picture: houses, road, town hall, "small ones", smoother motion.
 - *Data:* as before, plus the responsible app to put helpers in the right house.
 - *Files:* new `src/gui/town.rs` (whole Mac), `src/gui/city.rs` (keeps the app level), `src/monitor.rs` (grouping).
@@ -405,7 +411,7 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   house; houses keep their lots; a replay file makes screenshots repeatable.
 - *Budget:* 17%, now at 30 frames while something travels.
 
-**Step 6. Balloons and trucks.**
+**Step 6. Balloons and trucks.** Built.
 - *See:* network as balloons, disk as trucks, each with its printed size.
 - *Data:* one `nettop` left running while the view is open; disk bytes from step 1.
 - *Files:* `src/live.rs`, `src/monitor.rs`, `src/gui/town.rs`.
@@ -413,7 +419,7 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   number of balloons and trucks, give or take one; `nettop` ends when the view closes.
 - *Budget:* 19%, of which data 4.5%.
 
-**Step 7. Sky and signs.**
+**Step 7. Sky and signs.** Built.
 - *See:* heat in the sky, battery tower, the front app's flag, music notes, GPU paint.
 - *Data:* thermal state, battery, window owner, CoreAudio, IORegistry.
 - *Files:* `src/sys.rs`, `src/live.rs`, `src/gui/town.rs`.
@@ -421,7 +427,7 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   on saved output in `src/testdata/`, with private names removed.
 - *Budget:* 20%, of which data 5%.
 
-**Step 8. Paths.**
+**Step 8. Paths.** Built.
 - *See:* point at a house to see who it is connected to and who started it. Clicking a path explains it.
 - *Data:* pipes, local sockets and local network connections, every 5 s and on hover.
 - *Files:* `src/sys.rs`, `src/live.rs`, `src/gui/town.rs`.
@@ -429,21 +435,21 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   link is drawn when the other end is unknown.
 - *Budget:* 20%; paths cost data only while the view is open.
 
-**Step 9. Go inside.**
+**Step 9. Go inside.** Built.
 - *See:* the app level gains threads, live files and paths; the process card explains itself in plain words.
 - *Data:* threads, open files and file positions, for the open app only, 2 a second.
 - *Files:* `src/gui/city.rs`, `src/gui/memmap.rs`, `src/live.rs`.
 - *Test:* a test program reading a big file shows that file as "being read".
 - *Budget:* 17%; only one app is drawn, but its threads and files are read.
 
-**Step 10. More journeys.**
+**Step 10. More journeys.** Built.
 - *See:* "I saved a file", "I started a program" and "How far is the data?".
 - *Data:* small tests run once, on click, by diskclean itself; each under a second.
 - *Files:* `src/gui/journey.rs`, new `src/probe.rs`.
 - *Test:* memory is slower than cache on every run; the test file is always removed.
 - *Budget:* one core for under a second, on click only.
 
-**Step 11. Kid mode and honesty panel.**
+**Step 11. Kid mode and honesty panel.** Built; the second try with a child is still open.
 - *See:* big words, few labels, a guided "What is happening?" tour, the "?" panel, and a
   still version for people who turn motion off in macOS.
 - *Files:* `src/gui/town.rs`, `src/gui/keys.rs`, `README.md`.
