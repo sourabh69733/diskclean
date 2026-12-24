@@ -1141,7 +1141,7 @@ impl Gui {
                 stops.push((house(i), "The town hall is macOS itself".into(), format!("{} small helpers look after the screen, the sound, the network and everything else, so the apps do not have to.", t.load.pids.len())));
             }
             let gate = c.town.plan.gate();
-            stops.push((near(gate[0] * 0.75, 0.5, gate[1] * 0.75, 7.5), "Programs come and go".into(), format!("When a program starts, somebody walks in. When it quits, they go home. In the last 10 seconds {came} came and {went} left.")));
+            stops.push((near(gate[0] * 0.4, 0.5, gate[1] * 0.4, 8.0), "Programs come and go".into(), format!("When a program starts, somebody walks in. When it quits, they go home. In the last 10 seconds {came} came and {went} left.")));
             if !depots.is_empty() {
                 let at = c.town.plan.depot(1);
                 stops.push((near(at[0], 0.4, at[1], 6.5), "Files live in the warehouses".into(), format!("Trucks bring them to the apps and back. One truck carries {}. Right now: {}.", size(unit), traffic(read, write))));

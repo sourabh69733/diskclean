@@ -72,7 +72,7 @@ pub(super) struct View {
     pockets: Option<[Option<u64>; 2]>,
 }
 
-const HOME: Eye = Eye { target: [0.75, 0.1, 1.9], yaw: 0.16, pitch: 0.70, dist: 21.0 };
+const HOME: Eye = Eye { target: [0.6, 0.1, 1.7], yaw: 0.16, pitch: 0.66, dist: 18.6 };
 
 impl Default for View {
     fn default() -> View {
