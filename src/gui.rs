@@ -4,6 +4,7 @@ mod cleaner;
 mod explore;
 mod images;
 mod keys;
+mod memmap;
 mod ask;
 pub use keys::global_key;
 
@@ -362,6 +363,14 @@ fn stacked(ui: &mut Ui, parts: &[(u64, Color32)], total: u64, h: f32) {
 
 fn meter(ui: &mut Ui, frac: f64, color: Color32, h: f32) {
     stacked(ui, &[((frac.clamp(0.0, 1.0) * 10_000.0) as u64, color)], 10_000, h);
+}
+
+/// One color of a legend with its meaning.
+fn swatch(ui: &mut Ui, c: Color32, text: impl Into<String>) {
+    ui.spacing_mut().item_spacing.x = 5.0;
+    ui.label(RichText::new("■").color(c));
+    ui.label(RichText::new(text).color(MUTED).size(12.0));
+    ui.add_space(12.0);
 }
 
 fn legend(ui: &mut Ui, items: &[(&str, u64, Color32)]) {
