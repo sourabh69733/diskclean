@@ -19,6 +19,12 @@ mod lab;
 mod live;
 #[cfg(feature = "gui")]
 mod moves;
+#[cfg(feature = "gui")]
+mod net;
+#[cfg(feature = "gui")]
+mod links;
+#[cfg(feature = "gui")]
+mod signs;
 mod mcp;
 mod monitor;
 mod past;
