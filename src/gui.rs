@@ -4,6 +4,7 @@ mod city;
 mod cleaner;
 mod explore;
 mod images;
+mod journey;
 mod keys;
 mod lens;
 mod memmap;
@@ -202,6 +203,11 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 if let Some(pid) = pid.filter(|_| std::env::var_os("DISKCLEAN_CITY_INSIDE").is_some()) {
                     g.city.enter(pid, "Main".into());
                 }
+                g.set_view(View::City);
+            }
+            // Test hook: open the key press journey.
+            if std::env::var_os("DISKCLEAN_JOURNEY").is_some() {
+                g.city.journey = Some(journey::Journey::open());
                 g.set_view(View::City);
             }
             // Test hook: DISKCLEAN_POINTERS=scene,steps per second (0 = full speed).
@@ -443,7 +449,8 @@ fn save_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<()> {
 
 impl eframe::App for Gui {
     /// Test hook: with DISKCLEAN_SHOT, DISKCLEAN_INPUT="x,y;@x,y;esc;Space" sends one
-    /// step every 1.5 s from second 3: a click, only a hover (@), or a key by name.
+    /// step every 1.5 s from second 3: a click, only a hover (@), a key by
+    /// name, or "key" for a space bar event through macOS.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         let Some((_, start, _)) = &self.shot else { return };
         let due = (start.elapsed().as_secs_f32() - 3.0) / 1.5;
@@ -452,6 +459,11 @@ impl eframe::App for Gui {
         self.shot_step += 1;
         if let Some(key) = if step == "esc" { Some(egui::Key::Escape) } else { egui::Key::from_name(step) } {
             raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            return;
+        }
+        // A real macOS key event, for the journey.
+        if step == "key" {
+            journey::press_space();
             return;
         }
         let Some((Ok(x), Ok(y))) = step.trim_start_matches('@').split_once(',').map(|(x, y)| (x.parse(), y.parse())) else { return };
@@ -474,6 +486,10 @@ impl eframe::App for Gui {
         }
         ctx.request_repaint_after(Duration::from_millis(1000));
         self.keys(ctx);
+        // The journey listens to the space bar only while it is on screen.
+        if self.view != View::City {
+            self.city.journey = None;
+        }
         // Test hook: DISKCLEAN_SHOT=file.bmp saves a screenshot after a few seconds and exits.
         if let Some((path, start, asked)) = &mut self.shot {
             let wait = std::env::var("DISKCLEAN_SHOT_WAIT").ok().and_then(|v| v.parse().ok()).unwrap_or(8);

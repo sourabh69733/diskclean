@@ -1,6 +1,6 @@
 [package]
 name = "diskclean"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 description = "See where disk space goes on macOS and clean it safely"
 default-run = "diskclean"
@@ -20,7 +20,11 @@ eframe = { version = "0.38", optional = true }
 egui_extras = { version = "0.38", optional = true }
 egui_plot = { version = "0.39", optional = true }
 ratatui = "0.30"
-objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSFileManager", "NSGeometry", "NSURL", "NSString", "NSError"] }
+# Only for the time stamp of a key press (gui/journey.rs).
+objc2 = { version = "0.6", optional = true }
+block2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "block2", "NSApplication", "NSEvent", "NSGraphicsContext", "NSResponder", "NSScreen"] }
 global-hotkey = { version = "0.11", optional = true }
 tray-icon = { version = "0.28", optional = true }
 winit = { version = "0.30", optional = true }
@@ -31,7 +35,7 @@ sysinfo = { version = "0.40", default-features = false, features = ["system", "n
 # The desktop app and menu bar item. `--no-default-features` builds the small
 # terminal-only command.
 default = ["gui"]
-gui = ["dep:global-hotkey", "dep:eframe", "dep:egui_extras", "dep:egui_plot", "dep:tray-icon", "dep:winit", "dep:objc2-foundation"]
+gui = ["dep:global-hotkey", "dep:eframe", "dep:egui_extras", "dep:egui_plot", "dep:tray-icon", "dep:winit", "dep:objc2-foundation", "dep:objc2", "dep:block2", "dep:objc2-app-kit"]
 
 [profile.release]
 opt-level = 3

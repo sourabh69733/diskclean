@@ -108,6 +108,8 @@ pub(super) struct City {
     stores_busy: Arc<AtomicBool>,
     map: memmap::MemMap,
     live: Live,
+    /// Open journey; it covers the city.
+    pub journey: Option<journey::Journey>,
 }
 
 /// Brightness of a window for each level of work.
@@ -153,8 +155,11 @@ impl City {
         self.inside = Some((pid, name));
     }
 
-    /// Leaves the inside of a process, then the app. False when already at the top.
+    /// Leaves the journey, the inside of a process, then the app. False when already at the top.
     pub fn back(&mut self) -> bool {
+        if self.journey.take().is_some() {
+            return true;
+        }
         if self.inside.take().is_some() {
             return true;
         }
@@ -470,6 +475,27 @@ impl Gui {
             self.city.back();
         }
 
+        if let Some(j) = &mut self.city.journey {
+            let mut leave = false;
+            ui.horizontal(|ui| {
+                leave = ui.button("← City").clicked();
+                ui.heading(RichText::new("The journey of a key press").strong());
+                if j.started() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("↺ Show it again").clicked() {
+                            j.replay();
+                        }
+                        muted(ui, "Space: a new press · click a place to stay there");
+                    });
+                }
+            });
+            j.show(ui);
+            if leave {
+                self.city.journey = None;
+            }
+            return;
+        }
+
         let mut open: Option<Option<String>> = None;
         ui.horizontal(|ui| {
             if self.city.app.is_some() && ui.button(if self.city.inside.is_some() { "← City" } else { "← Whole Mac" }).clicked() {
@@ -493,6 +519,9 @@ impl Gui {
                         }
                     }
                 });
+                if self.city.app.is_none() && ui.button("▶ Follow a key press").on_hover_text("What happens between your finger and the screen").clicked() {
+                    self.city.journey = Some(journey::Journey::open());
+                }
             });
         });
         if let Some(a) = open {

@@ -36,7 +36,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Return", "Apps: show its processes · Browse: open the folder"),
     ("⌘⌫", "Quit the selected app or process, or move the selected item to the Trash (asks first)"),
     ("⌘R", "Refresh: measure folders again, reload Docker images or history"),
-    ("Space", "Pause or resume updates"),
+    ("Space", "Pause or resume updates; a new press on the key press page"),
     ("⌘W", "Close the window"),
     ("⌘?", "Show this list"),
     ("⌃⌥D", "From anywhere: open diskclean or bring it to the front"),
@@ -144,7 +144,8 @@ impl Gui {
                 self.pointers.step();
             }
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+        let journey = self.view == View::City && self.city.journey.is_some();
+        if !journey && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
             self.paused = !self.paused;
         }
         let filtered = matches!(self.view, View::Apps | View::Processes) && !self.filter.is_empty();

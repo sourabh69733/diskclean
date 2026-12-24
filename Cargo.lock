@@ -1037,12 +1037,15 @@ dependencies = [
 
 [[package]]
 name = "diskclean"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
+ "block2 0.6.2",
  "eframe",
  "egui_extras",
  "egui_plot",
  "global-hotkey",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "ratatui",
  "serde_json",

@@ -12,6 +12,8 @@ extern "C" {
     fn proc_listallpids(buffer: *mut u32, size: i32) -> i32;
     #[cfg(feature = "gui")]
     fn mach_timebase_info(out: *mut u32) -> i32;
+    #[cfg(feature = "gui")]
+    fn clock_gettime_nsec_np(clock: i32) -> u64;
 }
 
 /// `struct proc_regioninfo`: one mapped range of a process. Counts are in pages.
@@ -70,6 +72,23 @@ pub fn cpu_ticks(pid: u32) -> Option<(u64, u64)> {
     let r = unsafe { proc_pid_rusage(pid as i32, 0, buf.as_mut_ptr()) };
     // After the 16-byte uuid: user time, system time, ..., start time.
     (r == 0).then(|| (buf[2] + buf[3], buf[10]))
+}
+
+/// Instructions this program has run so far.
+#[cfg(feature = "gui")]
+pub fn instructions() -> Option<u64> {
+    let mut buf = [0u64; 37];
+    // SAFETY: flavor 4 writes one rusage_info_v4 (37 words) into the buffer.
+    let r = unsafe { proc_pid_rusage(std::process::id() as i32, 4, buf.as_mut_ptr()) };
+    (r == 0 && buf[31] > 0).then_some(buf[31])
+}
+
+/// Seconds since start-up without sleep: the clock macOS stamps events with.
+#[cfg(feature = "gui")]
+pub fn uptime() -> f64 {
+    const CLOCK_UPTIME_RAW: i32 = 8;
+    // SAFETY: reads a clock; no memory is passed.
+    unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) as f64 / 1e9 }
 }
 
 /// Nanoseconds in one kernel clock tick.
