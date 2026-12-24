@@ -8,7 +8,7 @@ use std::collections::HashMap;
 const GLOW: Color32 = Color32::from_rgb(239, 159, 39);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Block {
+pub(super) enum Block {
     Quiet,
     Written,
     Away,
@@ -104,8 +104,19 @@ fn build_cells(inn: &mut Inside, regs: &[sys::Region], now: Instant) {
 }
 
 impl MemMap {
-    /// Memory of one process, block by block.
-    pub fn show(&mut self, ui: &mut Ui, pid: u32, proc: Option<&Proc>, live: bool) {
+    /// Every cell and how fresh its last change is, 1 to 0.
+    pub fn cells(&self, pid: u32) -> Vec<(Block, f32)> {
+        let s = self.shared.lock().unwrap();
+        s.get(&pid).map_or_else(Vec::new, |i| i.cells.iter().map(|c| (c.kind, c.changed.map_or(0.0, |t| 1.0 - t.elapsed().as_secs_f32() / 3.0).max(0.0))).collect())
+    }
+
+    /// Bytes a cell stands for.
+    pub fn unit(&self, pid: u32) -> u64 {
+        self.shared.lock().unwrap().get(&pid).map_or(0, |i| i.unit)
+    }
+
+    /// Takes a new look when the last one is a second old.
+    pub fn look(&mut self, pid: u32, live: bool) {
         if live && self.at.is_none_or(|t| t.elapsed() > Duration::from_millis(950)) && !self.busy.swap(true, Relaxed) {
             self.at = Some(Instant::now());
             let (sh, busy) = (Arc::clone(&self.shared), Arc::clone(&self.busy));
@@ -117,6 +128,11 @@ impl MemMap {
                 busy.store(false, Relaxed);
             });
         }
+    }
+
+    /// Memory of one process, block by block.
+    pub fn show(&mut self, ui: &mut Ui, pid: u32, proc: Option<&Proc>, live: bool) {
+        self.look(pid, live);
         let Some(proc) = proc else {
             muted(ui, "This process has quit.");
             return;

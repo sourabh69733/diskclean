@@ -8,6 +8,7 @@ use super::town::{self, Block, Depot, Home, Pick, Plan, Town};
 use super::*;
 use crate::live::{Level, Live};
 use crate::moves::{self, Kind, Move};
+use crate::links::{self, How};
 use crate::{net, scan, signs};
 use egui::{pos2, Align2, FontId, Pos2, Rect};
 use std::collections::HashMap;
@@ -38,6 +39,17 @@ struct Load {
     cpu: f32,
     read: u64,
     write: u64,
+}
+
+impl Load {
+    fn add(&mut self, p: &monitor::Proc, dark: u64) {
+        self.pids.push(p.pid);
+        self.mem += p.mem;
+        self.dark += dark.min(p.mem);
+        self.cpu += p.cpu;
+        self.read += p.read;
+        self.write += p.write;
+    }
 }
 
 /// One process of a building. It keeps its place while the process lives.
@@ -119,7 +131,7 @@ pub(super) struct City {
     dark_busy: Arc<AtomicBool>,
     dark_at: Option<Instant>,
     stores_busy: Arc<AtomicBool>,
-    map: memmap::MemMap,
+    room: inside::Room,
     live: Live,
     town: Town,
     spots: HashMap<u32, Spot>,
@@ -132,6 +144,13 @@ pub(super) struct City {
     flow: f32,
     parcels: HashMap<Option<Spot2>, (f32, f32)>,
     signs: signs::Feed,
+    wires: links::Wires,
+    /// App of processes that macOS runs for another one.
+    owners: HashMap<u32, (String, String)>,
+    /// Apps by memory, for the list.
+    list: Vec<(String, u64)>,
+    /// The app in front.
+    front: Option<String>,
     faces: HashMap<String, Face>,
     pictures: Vec<(u32, Arc<Vec<u8>>)>,
     dive: Option<(f32, Dest)>,
@@ -215,6 +234,7 @@ fn say(m: &Move, more: bool) -> (u8, String) {
     let known = !m.who.name.is_empty() && m.who.app != m.who.name;
     let by = if m.by.name.is_empty() || m.by.name == "launchd" { HALL.to_string() } else { app(&m.by) };
     let lived = m.lived.map(|d| match d.as_millis() {
+        0 => "under 1 ms".into(),
         ms if ms < 1000 => format!("{ms} ms"),
         ms if ms < 90_000 => format!("{} s", ms / 1000),
         ms => dur(ms as u64 / 1000),
@@ -426,6 +446,67 @@ impl City {
         moving
     }
 
+    /// The app a process works for. Parts of macOS that run only for one app
+    /// (the pages of a browser, for example) belong to that app.
+    fn owner_of(&mut self, p: &monitor::Proc) -> Option<String> {
+        if !is_system(&p.exe) || p.exe.is_empty() {
+            return Some(p.app.clone());
+        }
+        // A pid can be used again by another program.
+        if let Some((_, app)) = self.owners.get(&p.pid).filter(|o| o.0 == p.name) {
+            return Some(app.clone());
+        }
+        let app = sys::responsible(p.pid)
+            .and_then(sys::path_of)
+            .filter(|exe| exe.contains(".app/"))
+            .map_or_else(|| p.app.clone(), |exe| monitor::app_name("", Some(Path::new(&exe))));
+        self.owners.insert(p.pid, (p.name.clone(), app.clone()));
+        Some(app)
+    }
+
+    /// Whom the ones at `at` are connected with: their place, how, how often.
+    fn friends(&self, at: Spot, wires: &links::Links) -> Vec<(Spot, How, u32)> {
+        let mut m: HashMap<(Spot2, How), (Spot, u32)> = HashMap::new();
+        for ((a, b, how), n) in wires {
+            let (Some(a), Some(b)) = (self.spots.get(a), self.spots.get(b)) else { continue };
+            let other = match (*a == at, *b == at) {
+                (true, false) => *b,
+                (false, true) => *a,
+                _ => continue,
+            };
+            m.entry((key(other), *how)).or_insert((other, 0)).1 += n;
+        }
+        let mut v: Vec<_> = m.into_iter().map(|((_, how), (s, n))| (s, how, n)).collect();
+        v.sort_by_key(|(s, how, n)| (std::cmp::Reverse(*n), key(*s), *how));
+        v
+    }
+
+    fn name_at(&self, s: Spot) -> &str {
+        match s {
+            Spot::Lot(i) => self.towers.iter().find(|t| t.slot == i).map_or("", |t| &t.load.name),
+            Spot::Cottage(i) => self.cottages.get(i).and_then(Option::as_ref).map_or("", |c| &c.load.name),
+        }
+    }
+
+    fn roof(&self, s: Spot) -> stage::V3 {
+        let at = self.door(s);
+        let h = match s {
+            Spot::Lot(i) => self.towers.iter().find(|t| t.slot == i).map_or(0.3, |t| self.block(t, &signs::Signs::default()).size().1),
+            Spot::Cottage(_) => 0.3,
+        };
+        [at[0], h, at[1]]
+    }
+
+    /// Who started the oldest one here, if that is somebody else.
+    fn starter(&self, l: &Load, at: Spot, procs: &[monitor::Proc]) -> Option<(String, Option<Spot>)> {
+        let of: HashMap<u32, &monitor::Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+        l.pids.iter().filter_map(|p| of.get(p)).filter(|p| self.spots.get(&p.ppid) != Some(&at)).max_by_key(|p| p.runtime).map(|p| match (p.ppid, self.spots.get(&p.ppid)) {
+            (0 | 1, _) => (HALL.to_string(), self.by_app.get(HALL).copied()),
+            (_, Some(s)) => (self.name_at(*s).to_string(), Some(*s)),
+            (pp, None) => (of.get(&pp).map_or("a program that is gone".into(), |p| p.app.clone()), None),
+        })
+    }
+
     /// Lets people walk for programs that started or quit.
     fn walk(&mut self, news: Vec<Move>, now: Instant) {
         for m in news {
@@ -627,7 +708,7 @@ fn measure_stores(app: &str, exe: &str) -> Vec<Store> {
 }
 
 /// Long warehouse names would run off the left edge.
-fn cut(name: &str) -> String {
+pub(super) fn cut(name: &str) -> String {
     if name.chars().count() <= 20 {
         return name.into();
     }
@@ -643,8 +724,26 @@ fn traffic(read: u64, write: u64) -> String {
     }
 }
 
+/// Color of a connection: for words, and for its lights.
+fn paint(how: How) -> (Color32, stage::V3) {
+    match how {
+        How::Pipe => (Color32::from_rgb(255, 190, 110), [1.0, 0.50, 0.12]),
+        How::Socket => (Color32::from_rgb(130, 225, 255), [0.15, 0.75, 1.0]),
+        How::Net => (Color32::from_rgb(255, 150, 220), [1.0, 0.22, 0.70]),
+    }
+}
+
+fn ways(how: How, n: u32) -> String {
+    let (one, many) = match how {
+        How::Pipe => ("a pipe", "pipes"),
+        How::Socket => ("a local socket", "local sockets"),
+        How::Net => ("a local connection", "local connections"),
+    };
+    if n == 1 { one.into() } else { format!("{n} {many}") }
+}
+
 /// A label on a dark pill.
-fn tag(p: &egui::Painter, at: Pos2, text: &str, size: f32, ink: Color32, used: &mut Vec<Rect>) -> Option<Rect> {
+pub(super) fn tag(p: &egui::Painter, at: Pos2, text: &str, size: f32, ink: Color32, used: &mut Vec<Rect>) -> Option<Rect> {
     let gal = p.layout_no_wrap(text.to_string(), FontId::proportional(size), ink);
     let r = Align2::CENTER_BOTTOM.anchor_size(at, gal.size()).expand2(Vec2::new(6.0, 2.0));
     if used.iter().any(|o| o.intersects(r)) || !p.clip_rect().contains_rect(r) {
@@ -717,9 +816,9 @@ impl Gui {
                     if ui.selectable_label(self.city.app.is_none(), "Whole Mac").clicked() {
                         open = Some(None);
                     }
-                    for a in view::sorted(&self.mon.snap.apps, Sort::Mem, "").iter().take(30) {
-                        if ui.selectable_label(self.city.app.as_ref() == Some(&a.name), format!("{}  {}", a.name, gb(a.mem))).clicked() {
-                            open = Some(Some(a.name.clone()));
+                    for (name, mem) in self.city.list.iter().take(30) {
+                        if ui.selectable_label(self.city.app.as_ref() == Some(name), format!("{name}  {}", gb(*mem))).clicked() {
+                            open = Some(Some(name.clone()));
                         }
                     }
                 });
@@ -741,7 +840,11 @@ impl Gui {
             self.city.open(a);
         }
         if let Some((pid, _)) = self.city.inside.clone() {
-            self.city.map.show(ui, pid, self.mon.snap.procs.iter().find(|p| p.pid == pid), live);
+            let proc = self.mon.snap.procs.iter().find(|p| p.pid == pid);
+            let by = proc.map_or(0, |p| p.ppid);
+            let by = if by <= 1 { HALL.to_string() } else { self.mon.snap.procs.iter().find(|p| p.pid == by).map_or("a program that is gone".into(), |p| p.name.clone()) };
+            let name = self.city.inside.as_ref().map_or(String::new(), |i| i.1.clone());
+            self.city.room.show(ui, pid, &name, proc, &by, live);
             return;
         }
         self.city_collect(&ctx, live);
@@ -750,6 +853,7 @@ impl Gui {
         if self.city.seen != Some(self.last) {
             self.city.seen = Some(self.last);
             let loads = self.city_loads();
+            self.city.front = signs::front().and_then(|pid| self.city.owner_of(self.mon.snap.procs.iter().find(|p| p.pid == pid)?)).filter(|a| a != "loginwindow");
             self.city.update(loads);
         }
         let c = &mut self.city;
@@ -806,6 +910,8 @@ impl Gui {
         let most = stores.iter().flatten().filter_map(|s| s.bytes).max().unwrap_or(1).max(1) as f32;
         let depots: Vec<Depot> = stores.iter().flatten().take(4).map(|s| Depot { share: s.bytes.map(|b| b as f32 / most) }).collect();
         let hot = resp.hover_pos().filter(|_| !resp.dragged()).and_then(|m| c.town.pick(rect, m, &blocks, &homes, &depots));
+        // Test hook: DISKCLEAN_POINT=app points at its building.
+        let hot = hot.or_else(|| std::env::var("DISKCLEAN_POINT").ok().and_then(|a| c.towers.iter().position(|t| t.load.name == a)).map(Pick::Tower));
         let hour = match c.sky % 4 {
             0 => crate::past::hour(),
             1 => 12.0,
@@ -815,6 +921,31 @@ impl Gui {
         let mut look = town::sky(hour);
         look.warm(signs.heat);
         let mut scene = c.town.scene(look, &blocks, &homes, &depots, hot);
+        let battery = slow.battery.as_ref().filter(|_| c.app.is_none());
+        if let Some(b) = battery {
+            c.town.battery(&mut scene, town::Cell { full: b.percent as f32 / 100.0, charging: b.charging }, hot == Some(Pick::Battery));
+        }
+        let front = |t: &Tower| c.app.is_none() && c.front.as_ref() == Some(&t.load.key);
+        if let Some(i) = c.towers.iter().position(front) {
+            c.town.flag(&mut scene, &blocks[i]);
+        }
+        // Whoever is pointed at shows whom it talks with, and who started it.
+        let spot = match hot {
+            Some(Pick::Tower(i)) => Some((Spot::Lot(c.towers[i].slot), &c.towers[i].load)),
+            Some(Pick::Home(i)) => c.cottages[i].as_ref().map(|h| (Spot::Cottage(i), &h.load)),
+            _ => None,
+        };
+        let friends = spot.filter(|_| live).map_or_else(Vec::new, |(at, _)| c.friends(at, &c.wires.keep(&ctx)));
+        let starter = spot.and_then(|(at, l)| c.starter(l, at, &self.mon.snap.procs));
+        if let Some((at, _)) = spot {
+            let up = |v: stage::V3| [v[0], v[1] + 0.05, v[2]];
+            for (o, how, _) in friends.iter().take(10) {
+                c.town.string(&mut scene, up(c.roof(at)), up(c.roof(*o)), paint(*how).1, false);
+            }
+            if let Some((_, Some(o))) = &starter {
+                c.town.string(&mut scene, up(c.roof(*o)), up(c.roof(at)), [0.9, 0.9, 1.0], true);
+            }
+        }
         scene.icons = std::mem::take(&mut c.pictures);
         stage::show(&p, rect, scene);
 
@@ -833,7 +964,21 @@ impl Gui {
             tall.sort_by_key(|(i, b)| (hot != Some(Pick::Tower(*i)), !b.hall));
             for (_, b) in tall.iter().take(if c.app.is_some() { 14 } else { 16 }) {
                 if let Some(q) = see(head(b)) {
-                    tag(&p, q, b.name, 12.0, white, &mut used);
+                    let text = if c.towers.iter().any(|t| t.slot == b.slot && front(t)) { format!("{} (in front)", b.name) } else { b.name.to_string() };
+                    tag(&p, q, &text, 12.0, white, &mut used);
+                }
+            }
+            for (o, how, n) in friends.iter().take(10) {
+                let at = c.roof(*o);
+                if let Some(q) = see([at[0], at[1] + 0.12, at[2]]) {
+                    tag(&p, q, &format!("{}: {}", cut(c.name_at(*o)), ways(*how, *n)), 11.5, paint(*how).0, &mut used);
+                }
+            }
+            if let Some(b) = battery {
+                let at = c.town.plan.square();
+                if let Some(q) = see([at[0], 1.8, at[1]]) {
+                    let more = if b.charging { ", charging" } else if b.on_ac { ", plugged in" } else { "" };
+                    tag(&p, q, &format!("Battery {}%{more}", b.percent), 11.5, Color32::from_rgb(150, 255, 170), &mut used);
                 }
             }
             for (i, s) in stores.iter().flatten().take(4).enumerate() {
@@ -932,6 +1077,19 @@ impl Gui {
             if l.read + l.write > 0 {
                 s += &format!("\n{}", traffic(l.read, l.write));
             }
+            if signs.sound.iter().any(|p| l.pids.contains(p)) {
+                s += "\nPlays sound";
+            }
+            if let Some((who, _)) = &starter {
+                s += &format!("\nStarted by {who}");
+            }
+            if !friends.is_empty() {
+                let mut names: Vec<&str> = friends.iter().map(|f| c.name_at(f.0)).collect();
+                names.dedup();
+                let more = if names.len() > 4 { format!(" and {} more", names.len() - 4) } else { String::new() };
+                names.truncate(4);
+                s += &format!("\nConnected with {}{more}", names.join(", "));
+            }
             if l.key == HALL {
                 s += "\nThe town hall: the many small programs that are macOS itself";
             }
@@ -950,6 +1108,13 @@ impl Gui {
                 if let Some(h) = &c.cottages[i] {
                     tip = Some(about(&h.load));
                     go = Some((c.town.plan.home(i), 0.3, &h.load));
+                }
+            }
+            Some(Pick::Battery) => {
+                if let Some(b) = battery {
+                    let flow = if b.watts.abs() < 0.1 { String::new() } else if b.watts > 0.0 { format!("\n{:.1} W go in", b.watts) } else { format!("\n{:.1} W go out", -b.watts) };
+                    let left = b.to_empty.filter(|_| !b.on_ac).map_or(String::new(), |m| format!("\nEmpty in about {}", dur(m as u64 * 60)));
+                    tip = Some(format!("The battery: {}% full{flow}{left}", b.percent));
                 }
             }
             Some(Pick::Depot(i)) => {
@@ -1002,55 +1167,47 @@ impl Gui {
     }
 
     /// What every building stands for, from the last sample.
-    fn city_loads(&self) -> Vec<Load> {
-        let c = &self.city;
-        let sh = c.shared.lock().unwrap();
+    fn city_loads(&mut self) -> Vec<Load> {
+        let c = &mut self.city;
         let snap = &self.mon.snap;
-        let dark = |pids: &[u32], mem: u64| pids.iter().filter_map(|p| sh.dark.get(p)).sum::<u64>().min(mem);
-        // Small parts of macOS share the town hall.
-        let mut sys: HashMap<&str, bool> = HashMap::new();
-        for p in &snap.procs {
-            *sys.entry(p.app.as_str()).or_insert(true) &= is_system(&p.exe);
+        c.owners.retain(|pid, _| snap.procs.iter().any(|p| p.pid == *pid));
+        let own: Vec<String> = snap.procs.iter().map(|p| c.owner_of(p).unwrap_or_else(|| p.app.clone())).collect();
+        let sh = c.shared.lock().unwrap();
+        let mut apps: HashMap<&str, (Load, bool)> = HashMap::new();
+        for (p, app) in snap.procs.iter().zip(&own) {
+            let (l, sys) = apps.entry(app).or_insert_with(|| (Load { key: app.clone(), name: app.clone(), ..Load::default() }, true));
+            l.add(p, sh.dark.get(&p.pid).copied().unwrap_or(0));
+            *sys &= is_system(&p.exe);
         }
-        let hall = |app: &str, mem: u64| mem < SMALL && sys.get(app).copied().unwrap_or(false);
-        let small: HashMap<&str, u64> = snap.apps.iter().map(|a| (a.name.as_str(), a.mem)).collect();
+        // Small parts of macOS share the town hall.
+        let hall = |app: &str| apps.get(app).is_some_and(|(l, sys)| *sys && l.mem < SMALL);
+        let mut whole = Load { key: HALL.into(), name: HALL.into(), ..Load::default() };
+        for (p, _) in snap.procs.iter().zip(&own).filter(|(_, a)| hall(a)) {
+            whole.add(p, sh.dark.get(&p.pid).copied().unwrap_or(0));
+        }
+        c.list = apps.values().filter(|(l, _)| !hall(&l.key)).map(|(l, _)| (l.key.clone(), l.mem)).chain((!whole.pids.is_empty()).then(|| (HALL.to_string(), whole.mem))).collect();
+        c.list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         match &c.app {
             None => {
-                let mut v = Vec::new();
-                let mut own = Load { key: HALL.into(), name: HALL.into(), ..Load::default() };
-                for a in &snap.apps {
-                    let l = Load { key: a.name.clone(), name: a.name.clone(), pid: None, pids: a.pids.clone(), mem: a.mem, dark: dark(&a.pids, a.mem), cpu: a.cpu, read: a.read, write: a.write };
-                    if hall(&a.name, a.mem) {
-                        own.pids.extend(l.pids);
-                        own.mem += l.mem;
-                        own.dark += l.dark;
-                        own.cpu += l.cpu;
-                        own.read += l.read;
-                        own.write += l.write;
-                    } else {
-                        v.push(l);
-                    }
-                }
-                if !own.pids.is_empty() {
-                    v.push(own);
+                let keep: Vec<String> = apps.keys().filter(|a| !hall(a)).map(|a| a.to_string()).collect();
+                let mut v: Vec<Load> = keep.iter().filter_map(|k| apps.get(k.as_str())).map(|x| x.0.clone()).collect();
+                if !whole.pids.is_empty() {
+                    v.push(whole);
                 }
                 v
             }
-            Some(app) => {
-                let whole = app == HALL;
-                let mut v: Vec<Load> = snap
-                    .procs
-                    .iter()
-                    .filter(|p| if whole { hall(&p.app, small.get(p.app.as_str()).copied().unwrap_or(0)) } else { &p.app == app })
-                    .map(|p| {
-                        let name = if whole { p.name.clone() } else { Some(short_name(&p.name, app)).filter(|n| n != "Helper").or_else(|| sh.roles.get(&p.pid).cloned()).unwrap_or_else(|| "Helper".into()) };
-                        Load { key: p.pid.to_string(), name, pid: Some(p.pid), pids: vec![p.pid], mem: p.mem, dark: dark(&[p.pid], p.mem), cpu: p.cpu, read: p.read, write: p.write }
-                    })
-                    .collect();
-                // The town hall has hundreds: the biggest ones get a building.
-                v.sort_by(|a, b| b.mem.cmp(&a.mem));
-                v
-            }
+            Some(app) => snap
+                .procs
+                .iter()
+                .zip(&own)
+                .filter(|(_, a)| if app == HALL { hall(a) } else { *a == app })
+                .map(|(p, _)| {
+                    let name = if app == HALL { p.name.clone() } else { Some(short_name(&p.name, app)).filter(|n| n != "Helper").or_else(|| sh.roles.get(&p.pid).cloned()).unwrap_or_else(|| "Helper".into()) };
+                    let mut l = Load { key: p.pid.to_string(), name, pid: Some(p.pid), ..Load::default() };
+                    l.add(p, sh.dark.get(&p.pid).copied().unwrap_or(0));
+                    l
+                })
+                .collect(),
         }
     }
 
@@ -1231,6 +1388,16 @@ mod tests {
         c.walk(vec![mv(Kind::Visit, ("ps", "ps"), ("zz", "zz"), Some(3))].into_iter().map(|mut m| { m.by.pid = 5; m }).collect(), t);
         assert_eq!(c.town.movers.len(), 3);
         assert_eq!(c.ticker.show(t).1, 3);
+    }
+
+    #[test]
+    fn connections_are_drawn_between_houses() {
+        let mut c = City::default();
+        c.update(vec![Load { pids: vec![1, 2], ..load("a", 100) }, Load { pids: vec![3], ..load("b", 50) }, Load { pids: vec![4], ..load("c", 5) }]);
+        let wires = links::Links::from([((1, 2, How::Pipe), 4), ((1, 3, How::Pipe), 1), ((2, 3, How::Pipe), 2), ((2, 4, How::Net), 1), ((2, 99, How::Socket), 1)]);
+        let f = c.friends(Spot::Lot(0), &wires);
+        assert_eq!(f, [(Spot::Lot(1), How::Pipe, 3), (Spot::Cottage(0), How::Net, 1)], "not itself, and nobody unknown");
+        assert_eq!((c.name_at(f[1].0), ways(f[0].1, f[0].2)), ("c", "3 pipes".to_string()));
     }
 
     #[test]

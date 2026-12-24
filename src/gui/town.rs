@@ -93,6 +93,11 @@ impl Plan {
         [DEPOT[i.min(3)] as f32 * PITCH, self.front()]
     }
 
+    /// The square between the warehouses.
+    pub fn square(&self) -> P2 {
+        [0.0, self.front()]
+    }
+
     fn half(&self) -> f32 {
         (self.r + self.belt) as f32 * PITCH + PITCH / 2.0
     }
@@ -216,8 +221,16 @@ pub fn depot_height(d: &Depot) -> f32 {
     d.share.map_or(0.45, |s| 0.45 + 0.75 * s)
 }
 
+/// The battery on the square in front of the town.
+#[derive(Clone, Copy)]
+pub struct Cell {
+    pub full: f32,
+    pub charging: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pick {
+    Battery,
     Tower(usize),
     Home(usize),
     Depot(usize),
@@ -356,7 +369,7 @@ impl Town {
                 let downtown = x.abs() <= r && z.abs() <= r;
                 let free = match p.lots.iter().position(|l| *l == (x, z)) {
                     Some(i) => !taken.get(i).copied().unwrap_or(false),
-                    None => z == r + 1 && !DEPOT.contains(&x),
+                    None => z == r + 1 && x != 0 && !DEPOT.contains(&x),
                 };
                 if !downtown && z <= r {
                     lawn(&mut v, cx, cz);
@@ -499,7 +512,7 @@ impl Town {
         s.lit.extend(if b.lit.is_empty() { &[0.0][..] } else { &b.lit });
         let mean = b.lit.iter().sum::<f32>() / many;
         let cut = b.packed * h;
-        let glow = if hot { 0.35 } else { 0.0 };
+        let glow = if hot { 0.14 } else { 0.0 };
         // Parts from the ground up: (part of the width, up to this part of the height).
         let parts: &[(f32, f32)] = if h < 1.3 || b.hall {
             &[(1.0, 1.0)]
@@ -582,6 +595,59 @@ impl Town {
         }
     }
 
+    /// A glass tank on a stand; the light in it is the charge that is left.
+    pub fn battery(&self, s: &mut Scene, c: Cell, hot: bool) {
+        let at = self.plan.square();
+        let put = |y: f32| [at[0], y, at[1]];
+        let ink = if c.full < 0.15 { [1.0, 0.12, 0.05] } else if c.full < 0.35 { [1.0, 0.55, 0.08] } else { [0.16, 1.0, 0.35] };
+        let steel = [0.32, 0.34, 0.38];
+        s.add(Shape::Pole, Thing::new(Kind::Plain, put(0.0), [1.0, 0.05, 1.0], rgb(150, 146, 138)));
+        s.add(Shape::Pole, Thing::new(Kind::Metal, put(0.05), [0.62, 0.10, 0.62], steel));
+        let (lo, room) = (0.15, 1.35);
+        let breath = if c.charging { 1.0 + 0.25 * (self.time * 3.0).sin() } else { 1.0 };
+        s.add(Shape::Pole, Thing::new(Kind::Glow, put(lo), [0.42, room * c.full.clamp(0.02, 1.0), 0.42], ink).glow(0.9 * breath));
+        for k in 0..=4 {
+            let y = lo + room * k as f32 / 4.0;
+            for i in 0..8 {
+                let a = i as f32 / 8.0 * TAU;
+                let p = [at[0] + a.cos() * 0.25, y, at[1] + a.sin() * 0.25];
+                if k < 4 {
+                    s.add(Shape::Box, Thing::new(Kind::Metal, p, [0.022, room / 4.0, 0.022], steel).turn(-a));
+                }
+                s.add(Shape::Box, Thing::new(Kind::Metal, p, [0.022, 0.02, 0.20], steel).turn(-a));
+            }
+        }
+        s.add(Shape::Pole, Thing::new(Kind::Metal, put(lo + room), [0.60, 0.07, 0.60], steel));
+        s.add(Shape::Pole, Thing::new(Kind::Metal, put(lo + room + 0.07), [0.20, 0.10, 0.20], [0.6; 3]));
+        s.add(Shape::Box, Thing::new(Kind::Spot, put(0.055), [2.2, 0.002, 2.2], ink).glow((0.8 + hot as u8 as f32) * breath));
+    }
+
+    /// A flag on the roof of the app that is in front.
+    pub fn flag(&self, s: &mut Scene, b: &Block) {
+        let at = self.plan.lot(b.slot);
+        let h = b.size().1 + if b.hall { 0.5 } else { 0.0 };
+        let (x, z) = (at[0] + b.size().0 * 0.15, at[1] + b.size().0 * 0.15);
+        s.add(Shape::Pole, Thing::new(Kind::Metal, [x, h, z], [0.03, 0.95, 0.03], [0.8; 3]));
+        for i in 0..7 {
+            let i = i as f32;
+            let wave = (self.time * 4.0 - i * 0.7).sin() * 0.012 * i;
+            let ink = if i as i32 % 2 == 0 { rgb(255, 64, 72) } else { rgb(240, 50, 60) };
+            s.add(Shape::Box, Thing::new(Kind::Plain, [x + 0.05 + i * 0.07, h + 0.62 + wave * 0.6, z + wave], [0.072, 0.30, 0.016], ink).glow(0.35));
+        }
+    }
+
+    /// A string of lights from roof to roof: two that are connected.
+    pub fn string(&self, s: &mut Scene, a: V3, b: V3, ink: V3, faint: bool) {
+        let far = (a[0] - b[0]).hypot(a[2] - b[2]).max(0.3);
+        let n = (far / if faint { 0.16 } else { 0.085 }).ceil().min(120.0) as usize;
+        for i in 0..=n {
+            let k = i as f32 / n.max(1) as f32;
+            let up = (0.45 + far * 0.24) * 4.0 * k * (1.0 - k);
+            let at = [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k + up, a[2] + (b[2] - a[2]) * k];
+            s.add(Shape::Bush, Thing::new(Kind::Glow, at, [0.042; 3], ink).glow(1.8));
+        }
+    }
+
     fn mover(&self, s: &mut Scene, m: &Mover) {
         let at = along(&m.path, m.gone);
         let (a, b) = (along(&m.path, m.gone - 0.10), along(&m.path, m.gone + 0.10));
@@ -643,7 +709,9 @@ impl Town {
             let at = self.plan.depot(i);
             (Pick::Depot(i), hit(ray, [at[0], 0.0, at[1]], [1.06, depot_height(d) + 0.2, 0.96]))
         });
-        towers.chain(homes).chain(depots).filter_map(|(p, d)| Some((p, d?))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0)
+        let at = self.plan.square();
+        let battery = std::iter::once((Pick::Battery, hit(ray, [at[0], 0.0, at[1]], [0.65, 1.65, 0.65])));
+        towers.chain(homes).chain(depots).chain(battery).filter_map(|(p, d)| Some((p, d?))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0)
     }
 }
 
@@ -834,6 +902,11 @@ mod tests {
                 t.camera.now = e;
             }
             let mut s = t.scene(sky(hour), &b, &h, &d, Some(Pick::Tower(3)));
+            t.battery(&mut s, Cell { full: 0.7, charging: true }, false);
+            t.flag(&mut s, &b[3]);
+            let roof = |i: usize| [t.plan.lot(b[i].slot)[0], b[i].size().1, t.plan.lot(b[i].slot)[1]];
+            t.string(&mut s, roof(3), roof(9), [0.2, 0.9, 1.0], false);
+            t.string(&mut s, roof(3), roof(20), [1.0, 0.6, 0.2], false);
             s.icons = (0..6).map(|i| (i, wall.clone())).collect();
             let Some((px, ms)) = stage::tests::picture(&s, 1400, 860) else { return };
             eprintln!("{name}: {} things, {ms:.1} ms a picture", s.count());

@@ -141,6 +141,25 @@ pub fn pids() -> Vec<u32> {
     }
 }
 
+/// The process macOS holds responsible for this one: Safari for the pages it
+/// shows, for example. Not a documented call, so it may be missing.
+#[cfg(feature = "gui")]
+pub fn responsible(pid: u32) -> Option<u32> {
+    type Ask = unsafe extern "C" fn(i32) -> i32;
+    extern "C" {
+        fn dlsym(handle: *mut std::ffi::c_void, name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    }
+    static ASK: std::sync::OnceLock<Option<Ask>> = std::sync::OnceLock::new();
+    let ask = (*ASK.get_or_init(|| {
+        // SAFETY: -2 is RTLD_DEFAULT; the name ends with a zero.
+        let f = unsafe { dlsym(-2isize as *mut _, c"responsibility_get_pid_responsible_for_pid".as_ptr()) };
+        // SAFETY: a function of this name takes a pid and gives a pid.
+        (!f.is_null()).then(|| unsafe { std::mem::transmute::<*mut std::ffi::c_void, Ask>(f) })
+    }))?;
+    // SAFETY: see above; it fails with a negative number.
+    u32::try_from(unsafe { ask(pid as i32) }).ok().filter(|p| *p != 0 && *p != pid)
+}
+
 pub fn uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { getuid() }

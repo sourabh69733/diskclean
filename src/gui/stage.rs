@@ -50,6 +50,7 @@ pub enum Kind {
     Leaves = 6,
     Warehouse = 8,
     Board = 9,
+    Floor = 16,
     Chip = 10,
     Picture = 11,
     Metal = 12,
@@ -337,6 +338,8 @@ pub struct Scene {
     /// Distance between lots, lots a side, front edge of the town.
     pub town: [f32; 3],
     pub time: f32,
+    /// No hills outside.
+    pub indoor: bool,
     /// Middle and radius of what throws shadows.
     pub focus: (V3, f32),
     /// New app pictures: place in the book (0 to 63) and RGBA pixels.
@@ -345,11 +348,11 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(look: Look, camera: Camera) -> Scene {
-        Scene { solid: Default::default(), floor: Vec::new(), soft: Default::default(), lit: Vec::new(), look, camera, town: [1.0, 1.0, 1.0], time: 0.0, focus: ([0.0; 3], 10.0), icons: Vec::new() }
+        Scene { solid: Default::default(), floor: Vec::new(), soft: Default::default(), lit: Vec::new(), look, camera, town: [1.0, 1.0, 1.0], time: 0.0, indoor: false, focus: ([0.0; 3], 10.0), icons: Vec::new() }
     }
 
     pub fn add(&mut self, shape: Shape, t: Thing) {
-        if t.kind == Kind::Town as u32 as f32 || t.kind == Kind::Board as u32 as f32 {
+        if [Kind::Town, Kind::Board, Kind::Floor].iter().any(|k| t.kind == *k as u32 as f32) {
             self.floor.push(t);
             return;
         }
@@ -389,7 +392,7 @@ impl Scene {
             four(l.bounce, 0.0),
             four(l.zenith, 0.0),
             four(l.horizon, l.fog),
-            four(self.town, 0.0),
+            four(self.town, self.indoor as u8 as f32),
             [self.time, l.clouds, l.lamps, size[1] as f32],
         ] {
             v.extend(x);

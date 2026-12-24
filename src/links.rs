@@ -57,16 +57,6 @@ pub enum How {
     Net,
 }
 
-impl How {
-    pub fn plain(self) -> &'static str {
-        match self {
-            How::Pipe => "a pipe",
-            How::Socket => "a local socket",
-            How::Net => "a local network connection",
-        }
-    }
-}
-
 /// Two processes and how many ways of each kind join them.
 pub type Links = BTreeMap<(u32, u32, How), u32>;
 
@@ -141,6 +131,13 @@ pub struct Thread {
     spent: u64,
 }
 
+impl Thread {
+    #[cfg(test)]
+    pub fn new(id: u64, name: &str, cpu: f32) -> Thread {
+        Thread { id, name: name.into(), cpu, spent: 0 }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Doing {
     Open,
@@ -156,6 +153,13 @@ pub struct OpenFile {
     pub at: u64,
     writes: bool,
     pub doing: Doing,
+}
+
+impl OpenFile {
+    #[cfg(test)]
+    pub fn new(fd: i32, path: &str, size: u64, doing: Doing) -> OpenFile {
+        OpenFile { fd, path: path.into(), size, at: 0, writes: false, doing }
+    }
 }
 
 /// One look into a process.
@@ -235,7 +239,6 @@ pub fn look(pid: u32, old: &Look) -> Look {
 
 struct State<T> {
     value: T,
-    /// Goes up with every new value.
     asked: Option<Instant>,
     of: u32,
     running: bool,
@@ -287,6 +290,12 @@ pub struct Eyes {
 }
 
 impl Eyes {
+    /// The last look, without asking for a new one.
+    pub fn last(&self, pid: u32) -> Look {
+        let s = self.state.lock().unwrap();
+        if s.of == pid { s.value.clone() } else { Look::default() }
+    }
+
     pub fn keep(&self, pid: u32, ctx: &egui::Context) -> Look {
         let mut s = self.state.lock().unwrap();
         s.asked = Some(Instant::now());

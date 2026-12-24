@@ -331,6 +331,19 @@ fn facade(o: Out) -> Wall {
         }
         return vec4f(haze(c, o.world), 1.0);
     }
+    if kind == 16 {
+        // Floor boards, a little polished.
+        let p = o.world.xz;
+        let w = max(fwidth(p.x) + fwidth(p.y), 1e-4);
+        let row = floor(p.y * 3.0);
+        let id = vec2f(floor(p.x * 0.6 + hash(vec2f(row, 3.0)) * 5.0), row);
+        c *= (0.7 + 0.45 * hash(id)) * (0.85 + 0.3 * noise(vec2f(p.x * 3.0, p.y * 40.0)));
+        c *= 1.0 - 0.6 * (1.0 - aa(abs(fract(p.y * 3.0) - 0.5) * -1.0 + 0.48, w * 3.0)) * (1.0 - smoothstep(0.02, 0.2, w));
+        c = light(c, n, o.world, 1.0);
+        // The room ends in the dark.
+        c *= 1.0 - smoothstep(4.5, 13.0, length(p));
+        return vec4f(c, 1.0);
+    }
     if kind == 2 || kind == 9 {
         var g: vec4f;
         if kind == 2 { g = town_ground(o.world); } else { g = board(o.world); }

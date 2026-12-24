@@ -4,6 +4,7 @@ mod city;
 mod cleaner;
 mod explore;
 mod images;
+mod inside;
 mod journey;
 mod keys;
 mod machine;
