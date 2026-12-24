@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::os::fd::FromRawFd;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +16,14 @@ const FORGET: Duration = Duration::from_secs(3);
 
 extern "C" {
     fn openpty(master: *mut i32, slave: *mut i32, name: *mut i8, termios: *const u8, size: *const u8) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn setsid() -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
+
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
+const TIOCSCTTY: u64 = 0x2000_7461;
 
 /// Bytes in and out of each process in one second.
 pub type Bytes = HashMap<u32, (u64, u64)>;
@@ -68,18 +76,29 @@ fn start() -> Option<(Child, File)> {
     if unsafe { openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) } != 0 {
         return None;
     }
+    // No program we start may hold our end open: `nettop` ends when it closes.
+    // SAFETY: plain requests on the two new descriptors.
+    unsafe {
+        fcntl(master, F_SETFD, FD_CLOEXEC);
+        fcntl(slave, F_SETFD, FD_CLOEXEC);
+    }
     // SAFETY: two new descriptors that nobody else owns.
     let (ours, theirs) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
     // With an empty input it would ask for keys all the time, at full speed.
     let keys = theirs.try_clone().ok()?;
-    let child = Command::new("nettop")
-        .args(["-P", "-L", "0", "-d", "-s", "1", "-x", "-J", "bytes_in,bytes_out"])
-        .stdin(keys)
-        .stdout(theirs)
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    Some((child, ours))
+    let mut cmd = Command::new("nettop");
+    cmd.args(["-P", "-L", "0", "-d", "-s", "1", "-x", "-J", "bytes_in,bytes_out"]).stdin(keys).stdout(theirs).stderr(Stdio::null());
+    // SAFETY: two system calls that are allowed between fork and exec. They
+    // make this its own terminal, so macOS hangs up on it when we are gone.
+    unsafe {
+        cmd.pre_exec(|| {
+            if setsid() < 0 || ioctl(0, TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Some((cmd.spawn().ok()?, ours))
 }
 
 /// Hands over every second until `each` says no. `nettop` ends with it, also
@@ -157,6 +176,24 @@ mod tests {
         assert!(line.contains(" 0:00."), "nettop is idle most of the time: {line}");
         // Every second comes when it is over, not in a heap later.
         assert!(secs.windows(2).skip(1).all(|w| (0.5..1.8).contains(&(w[1] - w[0]))), "{secs:?}");
+    }
+
+    /// As when the app quits or is killed: nobody stops `nettop` by hand.
+    #[test]
+    fn nettop_does_not_outlive_us() {
+        let (mut child, ours) = start().unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(child.try_wait().unwrap().is_none(), "it runs");
+        drop(ours);
+        let t = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if t.elapsed() > Duration::from_secs(4) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("still there");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]
