@@ -766,21 +766,28 @@ impl Gui {
 
         if let Some(j) = &mut self.city.journey {
             let mut leave = false;
+            let mut other = None;
             ui.horizontal(|ui| {
                 leave = ui.button("← City").clicked();
-                ui.heading(RichText::new("The journey of a key press").strong());
+                for (t, name) in journey::TALES {
+                    if ui.selectable_label(j.tale == t, RichText::new(name).size(15.0)).clicked() && j.tale != t {
+                        other = Some(t);
+                    }
+                }
                 if j.started() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("↺ Show it again").clicked() {
                             j.replay();
                         }
-                        muted(ui, "Space: a new press · click a place to stay there");
+                        muted(ui, "Space: do it again");
                     });
                 }
             });
             j.show(ui);
             if leave {
                 self.city.journey = None;
+            } else if let Some(t) = other {
+                self.city.journey = Some(journey::Journey::open(t));
             }
             return;
         }
@@ -831,8 +838,8 @@ impl Gui {
                 if self.city.app.is_none() && ui.button("↓ The machine").on_hover_text("Go down to the chip: its workers, its desk and the traffic between them").clicked() {
                     self.city.machine = Some(machine::View::default());
                 }
-                if self.city.app.is_none() && ui.button("▶ Follow a key press").on_hover_text("What happens between your finger and the screen").clicked() {
-                    self.city.journey = Some(journey::Journey::open());
+                if self.city.app.is_none() && ui.button("▶ Journeys").on_hover_text("Follow a key press, a saved file or a new program on its way through the Mac").clicked() {
+                    self.city.journey = Some(journey::Journey::open(journey::Tale::Key));
                 }
             });
         });

@@ -1,19 +1,21 @@
-//! A journey: one key press followed from the finger to the screen, slowed
-//! down. Real times where they can be read, and it says where they cannot.
+//! Journeys: a key press, a saved file, a started program and a piece of data
+//! followed from place to place, slowed down. Real times where they can be
+//! read, and it says where they cannot.
 
+use super::sets::{self, Set};
+use super::stage::{Camera, Eye};
 use super::*;
+use crate::probe;
 use block2::RcBlock;
 use eframe::{egui_wgpu, wgpu};
-use egui::{pos2, vec2, Align2, FontId, Pos2, Rect, Shape};
+use egui::{pos2, vec2, FontId, Rect};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSScreen};
 use std::ptr::NonNull;
 
-const SUN: Color32 = Color32::from_rgb(255, 226, 125);
 const WALL: Color32 = Color32::from_rgb(55, 138, 221);
 const DIM: Color32 = Color32::from_rgb(58, 64, 80);
-const PAPER: Color32 = Color32::from_rgb(232, 236, 244);
 /// Time for one step of the replay, and the part of it that moves.
 const STEP: f32 = 4.0;
 const MOVE: f32 = 1.8;
@@ -53,63 +55,146 @@ impl Press {
     }
 }
 
-struct Step {
-    name: &'static str,
+/// What is followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tale {
+    Key,
+    Save,
+    Start,
+    Far,
+}
+
+pub(super) const TALES: [(Tale, &str); 4] = [(Tale::Key, "I press a key"), (Tale::Save, "I save a file"), (Tale::Start, "I start a program"), (Tale::Far, "How far is the data?")];
+
+pub(super) struct Step {
+    pub name: &'static str,
     title: &'static str,
     /// What happens, for a child.
     words: &'static str,
     /// The clock behind the number, or why there is none.
     source: &'static str,
     measured: bool,
+    pub set: Set,
 }
 
-const STEPS: [Step; 6] = [
-    Step {
-        name: "Keyboard",
-        title: "Your finger presses a key",
-        words: "Under the key, a tiny switch closes. The keyboard notices and sends a number that means: space bar.",
-        source: "This happens inside the keyboard. No program can put a clock there.",
-        measured: false,
-    },
-    Step {
-        name: "Knock",
-        title: "Knock, knock!",
-        words: "The keyboard knocks on the chip's door. The chip stops its work for a tiny moment to listen. Grown-ups call this an interrupt.",
-        source: "macOS does not tell apps when the knock came.",
-        measured: false,
-    },
-    Step {
-        name: "macOS",
-        title: "macOS carries the message",
-        words: "macOS writes down the time. Then it looks which window is in front, and hands the key to that app.",
-        source: "From the time macOS stamped on the key until diskclean got it.",
-        measured: true,
-    },
-    Step {
-        name: "App",
-        title: "The app wakes up",
-        words: "diskclean was waiting. Now it sees the key and works out what the new picture should look like.",
-        source: "From getting the key until the new picture was worked out.",
-        measured: true,
-    },
-    Step {
-        name: "Painter",
-        title: "The painter colors the picture",
-        words: "A special part of the chip, the GPU, gives every dot of this window its color.",
-        source: "Until the GPU said it was done. Waiting for an empty canvas is part of it.",
-        measured: true,
-    },
-    Step {
-        name: "Screen",
-        title: "The screen shows it",
-        words: "The screen changes its picture many times a second. At the next change, you saw the key go down.",
-        source: "macOS does not tell this window when its picture was really shown.",
-        measured: false,
-    },
+const fn step(set: Set, measured: bool, name: &'static str, title: &'static str, words: &'static str, source: &'static str) -> Step {
+    Step { name, title, words, source, measured, set }
+}
+
+impl Tale {
+    pub(super) fn steps(self) -> &'static [Step] {
+        match self {
+            Tale::Key => &KEY,
+            Tale::Save => &SAVE,
+            Tale::Start => &START,
+            Tale::Far => &FAR,
+        }
+    }
+
+    /// Before it starts: what to do, and what happens then.
+    fn invite(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Tale::Key => ("Press the space bar", "and follow it all the way to the screen, slowed down so you can see it.", "diskclean notes only when the space bar went down in this window. It keeps nothing after you leave."),
+            Tale::Save => ("Save a file", "and see where it goes before it is really safe.", "Press space or the button. diskclean writes a test file of 1 MB, takes the time, and removes it."),
+            Tale::Start => ("Start a program", "and see it move in, work and leave.", "Press space or the button. diskclean starts /usr/bin/true, a tiny program of macOS that does nothing."),
+            Tale::Far => ("Fetch some data", "from very near and from very far away.", "Press space or the button. A test of about a second. Its file of 16 MB is removed at once."),
+        }
+    }
+}
+
+const KEY: [Step; 6] = [
+    step(Set::Keys, false, "Keyboard", "Your finger presses a key", "Under the key, a tiny switch closes. The keyboard notices and sends a number that means: space bar.", "This happens inside the keyboard. No program can put a clock there."),
+    step(Set::Door, false, "Knock", "Knock, knock!", "The keyboard knocks on the chip's door. The chip stops its work for a tiny moment to listen. Grown-ups call this an interrupt.", "macOS does not tell apps when the knock came."),
+    step(Set::Office, true, "macOS", "macOS carries the message", "macOS writes down the time. Then it looks which window is in front, and hands the key to that app.", "From the time macOS stamped on the key until diskclean got it."),
+    step(Set::House, true, "App", "The app wakes up", "diskclean was waiting. Now it sees the key and works out what the new picture should look like.", "From getting the key until the new picture was worked out."),
+    step(Set::Painter, true, "Painter", "The painter colors the picture", "A special part of the chip, the GPU, gives every dot of this window its color.", "Until the GPU said it was done. Waiting for an empty canvas is part of it."),
+    step(Set::Screen, false, "Screen", "The screen shows it", "The screen changes its picture many times a second. At the next change, you saw the key go down.", "macOS does not tell this window when its picture was really shown."),
 ];
 
+const SAVE: [Step; 5] = [
+    step(Set::Packing, false, "App", "The app packs a box", "You click Save. The app puts everything that must be kept into one box and writes a name on it.", "Here the box was packed before the clock started."),
+    step(Set::Office, true, "macOS", "macOS takes the box", "The app gives the box to macOS and goes on with its work. For the app, the file is saved now.", "Until macOS had taken all bytes from diskclean."),
+    step(Set::Desk, false, "Memory", "It waits on the desk", "But the box is only on the desk, in memory. If the power went out now, it would be gone. So macOS brings it away soon.", "How long a file waits here is up to macOS. In this test it was sent on at once."),
+    step(Set::Store, true, "SSD", "The warehouse takes it in", "The box drives to the warehouse, the SSD. Tiny cells there lock in every bit. Only now is it really safe.", "From asking for it to be made safe until the SSD said: done."),
+    step(Set::Asleep, false, "Safe", "Safe, even without power", "Now the Mac can sleep or be switched off. The warehouse needs no power to remember.", "A rule of how an SSD works, not something measured here."),
+];
+
+const START: [Step; 5] = [
+    step(Set::House, false, "App", "An app asks for a helper", "You click an icon, or an app needs help. It asks macOS: please start this program for me.", "This time diskclean asked. The clock starts right after."),
+    step(Set::Build, true, "macOS", "macOS builds a new house", "macOS gives the newcomer a number, a place in memory and a first worker. Then it opens the door.", "From asking until macOS said: it is there."),
+    step(Set::Work, true, "Works", "The program works", "The new program finds its tools, does its job, and says goodbye. This one had nothing to do, so it left at once.", "From being there until macOS told us that it had ended."),
+    step(Set::Gone, false, "Gone", "The house is taken down", "macOS takes back the memory and the number. Nothing is left, and the next program can use the place.", "This happens inside macOS, partly before it tells us of the end."),
+    step(Set::Town, false, "Town", "This happens all day long", "Your Mac does this over and over, also when you do nothing. In the city you can see them walk in and out.", "The city counts the real ones as they happen."),
+];
+
+const FAR: [Step; 4] = [
+    step(Set::Pocket, true, "Pocket", "First look: in the pocket", "Each worker in the chip has a tiny pocket right at hand. What was just used is still in there.", "Average of 200,000 fetches from 32 KB. Grown-ups call this the L1 cache."),
+    step(Set::Shelf, true, "Shelf", "Then: on the shelf nearby", "Not in the pocket? The workers of a team share a shelf. It holds much more, but takes a few steps.", "Average of 200,000 fetches from 2 MB. Grown-ups call this the L2 cache."),
+    step(Set::Desk, true, "Memory", "Then: on the big desk", "Everything open right now lies here, in memory. It is outside the workshop, so the worker has to wait.", "Average of 200,000 fetches from all over 96 MB, in no order."),
+    step(Set::Store, true, "SSD", "At last: the warehouse", "Everything else is far away on the SSD. In that time a worker could do a huge pile of other work, and does.", "Average of 60 reads of 16 KB each, from a file that was not in memory."),
+];
+
+/// What the test of a tale brought.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Told {
+    Saved(probe::Saved),
+    Started(probe::Started),
+    Far(probe::Far),
+}
+
+impl Told {
+    fn run(tale: Tale) -> Option<Told> {
+        match tale {
+            Tale::Key => None,
+            Tale::Save => probe::save().map(Told::Saved),
+            Tale::Start => probe::start().map(Told::Started),
+            Tale::Far => Some(Told::Far(probe::far())),
+        }
+    }
+
+    /// Real time of each step, where it was measured.
+    fn times(&self) -> [Option<f64>; 6] {
+        match self {
+            Told::Saved(s) => [None, Some(s.handed), None, Some(s.safe), None, None],
+            Told::Started(s) => [None, Some(s.made), Some(s.lived), None, None, None],
+            Told::Far(f) => [Some(f.small), Some(f.big), Some(f.memory), f.ssd, None, None],
+        }
+    }
+
+    fn extra(&self, step: usize) -> Option<String> {
+        match (self, step) {
+            (Told::Saved(s), 1) => Some(format!("That was {}.", super::size(s.bytes as u64))),
+            (Told::Saved(s), 3) => Some(format!("It took {:.0} times as long as handing it over.", s.safe / s.handed)),
+            (Told::Started(s), 1) => Some(format!("It got the number {}.", s.pid)),
+            (Told::Started(s), 2) => Some(format!("A core worked {} for it.", ms(s.worked))),
+            (Told::Far(f), 1..=3) => {
+                let t = [f.small, f.big, f.memory, f.ssd?][step];
+                Some(format!("If the pocket took one second, this would take {}.", human(t / f.small)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Seconds in the words of a person.
+fn human(s: f64) -> String {
+    match s {
+        s if s < 99.5 => format!("{s:.0} seconds"),
+        s if s < 5400.0 => format!("{:.0} minutes", s / 60.0),
+        s if s < 129_600.0 => format!("{:.0} hours", s / 3600.0),
+        s => format!("{:.0} days", s / 86400.0),
+    }
+}
+
 fn ms(s: f64) -> String {
-    if s < 0.01 { format!("{:.1} ms", s * 1e3) } else { format!("{:.0} ms", s * 1e3) }
+    match s {
+        s if s < 1e-7 => format!("{:.1} ns", s * 1e9),
+        s if s < 1e-6 => format!("{:.0} ns", s * 1e9),
+        s if s < 1e-4 => format!("{:.0} µs", s * 1e6),
+        s if s < 1e-3 => format!("{:.2} ms", s * 1e3),
+        s if s < 0.01 => format!("{:.1} ms", s * 1e3),
+        s => format!("{:.0} ms", s * 1e3),
+    }
 }
 
 fn millions(n: u64) -> String {
@@ -222,9 +307,20 @@ impl egui_wgpu::CallbackTrait for Finish {
     fn paint(&self, _: egui::PaintCallbackInfo, _: &mut wgpu::RenderPass<'static>, _: &egui_wgpu::CallbackResources) {}
 }
 
+/// A test on its way.
+#[derive(Default)]
+struct Lab {
+    running: AtomicBool,
+    told: Mutex<Option<Option<Told>>>,
+}
+
 pub(super) struct Journey {
+    pub tale: Tale,
     press: Arc<Mutex<Press>>,
     _ear: Option<Ear>,
+    lab: Arc<Lab>,
+    told: Option<Told>,
+    failed: bool,
     /// Start of the replay.
     start: Option<Instant>,
     /// A step picked by hand; the replay stops there.
@@ -233,34 +329,86 @@ pub(super) struct Journey {
     past: Vec<f64>,
     noted: bool,
     hz: u32,
+    camera: Camera,
+    /// Step the camera went to.
+    seen: Option<usize>,
+    time: f32,
+    frame: Option<Instant>,
 }
 
 impl Journey {
-    pub fn open() -> Journey {
+    pub fn open(tale: Tale) -> Journey {
         let press = Arc::new(Mutex::new(Press::default()));
         let hz = objc2::MainThreadMarker::new().and_then(NSScreen::mainScreen).map_or(60, |s| s.maximumFramesPerSecond().max(1) as u32);
-        Journey { _ear: Ear::new(&press), press, start: None, held: None, past: Vec::new(), noted: false, hz }
+        let from = Eye { yaw: -0.9, dist: 34.0, ..sets::HOME };
+        Journey {
+            tale,
+            _ear: (tale == Tale::Key).then(|| Ear::new(&press)).flatten(),
+            press,
+            lab: Arc::default(),
+            told: None,
+            failed: false,
+            start: None,
+            held: None,
+            past: Vec::new(),
+            noted: false,
+            hz,
+            camera: Camera::new(from, sets::HOME, 3.0, 40.0, 8.0),
+            seen: None,
+            time: 0.0,
+            frame: None,
+        }
     }
 
-    /// Step on stage and how far it is, 0 to 1. None before the first press.
+    fn steps(&self) -> &'static [Step] {
+        self.tale.steps()
+    }
+
+    /// Runs the test of this tale; the replay starts when it is done.
+    pub fn go(&mut self, ctx: &egui::Context) {
+        if self.tale == Tale::Key || self.lab.running.swap(true, Relaxed) {
+            return;
+        }
+        (self.start, self.held, self.failed) = (None, None, false);
+        let (lab, tale, ctx) = (Arc::clone(&self.lab), self.tale, ctx.clone());
+        std::thread::spawn(move || {
+            let told = Told::run(tale);
+            *lab.told.lock().unwrap() = Some(told);
+            lab.running.store(false, Relaxed);
+            ctx.request_repaint();
+        });
+    }
+
+    fn times(&self) -> [Option<f64>; 6] {
+        if self.tale == Tale::Key { self.press.lock().unwrap().times() } else { self.told.map_or([None; 6], |t| t.times()) }
+    }
+
+    /// Step on stage and how far it is, 0 to 1. None before the start.
     fn now(&self) -> Option<(usize, f32)> {
         let t = self.start?.elapsed().as_secs_f32();
         if let Some(i) = self.held {
             return Some((i, 1.0));
         }
-        Some(at(t))
+        Some(at(t, self.steps().len()))
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let pressed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, repeat: false, .. })));
-        if pressed {
+        let timed = pressed && self.tale == Tale::Key;
+        if timed {
             (self.start, self.held, self.noted) = (Some(Instant::now()), None, false);
             // Without a stamp of its own (test input), old readings are not this press.
             let mut p = self.press.lock().unwrap();
             if p.drawn.is_some() {
                 *p = Press::default();
             }
+        } else if pressed {
+            self.go(&ctx);
+        }
+        if let Some(told) = self.lab.told.lock().unwrap().take() {
+            (self.told, self.failed) = (told, told.is_none());
+            self.start = told.map(|_| Instant::now());
         }
         let press = *self.press.lock().unwrap();
         if let Some(t) = press.total().filter(|_| !self.noted) {
@@ -272,122 +420,183 @@ impl Journey {
             self.past.push(t);
         }
         let now = self.now();
-        let size = vec2(ui.available_width(), (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(560.0));
-        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-        let p = ui.painter_at(rect);
-        if pressed {
-            p.add(egui_wgpu::Callback::new_paint_callback(rect, Finish { press: Arc::clone(&self.press), ctx: ctx.clone(), once: AtomicBool::new(false) }));
+        let clock = Instant::now();
+        let dt = self.frame.map_or(0.0, |t| clock.duration_since(t).as_secs_f32().min(0.1));
+        self.frame = Some(clock);
+        self.time += dt;
+        let steps = self.steps();
+        let at = now.map(|n| n.0);
+        if self.seen != at {
+            self.seen = at;
+            self.camera.goal = at.map_or(sets::HOME, |i| sets::eye(i, steps.len()));
         }
+        let mut moving = self.camera.glide(dt);
 
-        // The six places on the way.
-        let gap = rect.width() / 6.0;
-        let u = (gap / 160.0).clamp(0.7, 1.15);
-        let road = rect.top() + 230.0;
-        let place = |i: usize| pos2(rect.left() + gap * (i as f32 + 0.5), road);
-        p.line_segment([place(0), place(5)], Stroke::new(3.0, LINE));
-        let step = now.map(|n| n.0);
-        for (i, s) in STEPS.iter().enumerate() {
-            let on = match now {
+        let size = vec2(ui.available_width(), (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(420.0));
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        let p = ui.painter_at(rect);
+        self.camera.steer(ui, &resp);
+        if resp.dragged() || resp.hovered() && ui.input(|i| i.smooth_scroll_delta().y != 0.0 || i.zoom_delta() != 1.0) {
+            ctx.request_repaint();
+        }
+        // How far each place is with its work, 0 to 1.
+        let on: Vec<f32> = (0..steps.len())
+            .map(|i| match now {
                 // The very first picture already shows the key down: it is the
                 // answer to the press whose times are taken.
                 Some((0, k)) if i == 0 => (k * STEP / MOVE).clamp(0.01, 1.0),
                 Some((n, k)) if n == i => ((k * STEP - 0.6) / (MOVE - 0.6)).clamp(0.0, 1.0),
                 Some((n, _)) if n > i => 1.0,
                 _ => 0.0,
-            };
-            let c = place(i);
-            art(&p, i, c - vec2(0.0, 105.0 * u), u, on);
-            let active = step == Some(i);
-            p.circle(c, 7.0, if on > 0.0 { SUN } else { DIM }, Stroke::NONE);
-            p.text(c + vec2(0.0, 16.0), Align2::CENTER_TOP, s.name, FontId::proportional(16.0), if active { Color32::WHITE } else { MUTED });
-            let t = press.times()[i].filter(|_| step.is_some_and(|n| n >= i));
-            p.text(c + vec2(0.0, 38.0), Align2::CENTER_TOP, t.map_or(String::new(), ms), FontId::proportional(13.0), GREEN);
-            if resp.clicked() && self.start.is_some() && resp.interact_pointer_pos().is_some_and(|m| (m.x - c.x).abs() < gap / 2.0 && m.y < road + 60.0) {
+            })
+            .collect();
+        let go = now.map(|(i, k)| (i, if self.held.is_some() { 1.0 } else { (k * STEP / 0.9).min(1.0) }));
+        stage::show(&p, rect, sets::scene(self.camera, steps, &on, go, self.time));
+        if timed {
+            p.add(egui_wgpu::Callback::new_paint_callback(rect, Finish { press: Arc::clone(&self.press), ctx: ctx.clone(), once: AtomicBool::new(false) }));
+        }
+
+        // Names over the places, and their times once they are known.
+        let times = self.times();
+        let mut used = Vec::new();
+        for (i, s) in steps.iter().enumerate() {
+            let place = sets::spot(i, steps.len());
+            let Some((q, _)) = self.camera.project(rect, [place[0], 2.55, place[1]]) else { continue };
+            let t = times[i].filter(|_| at.is_some_and(|n| n >= i)).map_or(String::new(), |t| format!("  {}", ms(t)));
+            let here = at == Some(i);
+            if here || at.is_none() || q.y < rect.top() + rect.height() * 0.5 {
+                city::tag(&p, q, &format!("{}{t}", s.name), if here { 16.0 } else { 13.0 }, if here { Color32::WHITE } else { TEXT }, &mut used);
+            }
+            if resp.clicked() && self.start.is_some() && resp.interact_pointer_pos().is_some_and(|m| m.distance(q + vec2(0.0, 30.0)) < 55.0) {
                 self.held = Some(i);
                 ctx.request_repaint();
             }
         }
-        // The message on its way.
-        if let Some((i, k)) = now {
-            let go = (k * STEP / 0.8).min(1.0);
-            let go = go * go * (3.0 - 2.0 * go);
-            let from = place(i.saturating_sub(1));
-            let at = from + (place(i) - from) * go;
-            p.circle_filled(at, 17.0, SUN.gamma_multiply(0.25));
-            p.circle_filled(at, 10.0, SUN);
-        }
 
+        // The words.
         let mid = rect.center().x;
-        let mut y = road + 92.0;
+        let back = |r: Rect| p.rect_filled(r, CornerRadius::same(12), Color32::from_rgba_unmultiplied(10, 12, 20, 205));
+        let center = |text: String, size: f32, c: Color32, wide: f32| {
+            let mut job = egui::text::LayoutJob::simple(text, FontId::proportional(size), c, wide);
+            job.halign = egui::Align::Center;
+            ctx.fonts_mut(|f| f.layout_job(job))
+        };
+        let wide = (rect.width() - 60.0).min(800.0);
         let Some((i, _)) = now else {
-            p.text(pos2(mid, y), Align2::CENTER_TOP, "Press the space bar", FontId::proportional(34.0), Color32::WHITE);
-            p.text(pos2(mid, y + 52.0), Align2::CENTER_TOP, "and follow it all the way to the screen, slowed down so you can see it.", FontId::proportional(18.0), MUTED);
-            p.text(pos2(mid, y + 96.0), Align2::CENTER_TOP, "diskclean notes only when the space bar went down in this window. It keeps nothing after you leave.", FontId::proportional(13.0), MUTED);
+            let (a, b, c) = self.tale.invite();
+            let (b, c) = if self.lab.running.load(Relaxed) { ("Taking the time…", c) } else if self.failed { ("That did not work. Try again.", c) } else { (b, c) };
+            let lines = [center(a.into(), 32.0, Color32::WHITE, wide), center(b.into(), 18.0, TEXT, wide), center(c.into(), 13.0, MUTED, wide)];
+            let h: f32 = lines.iter().map(|g| g.size().y + 8.0).sum();
+            let r = Rect::from_center_size(pos2(mid, rect.bottom() - h / 2.0 - 34.0), vec2(wide + 30.0, h + 26.0));
+            back(r);
+            let mut y = r.top() + 14.0;
+            for g in lines {
+                let step = g.size().y + 8.0;
+                p.galley(pos2(mid, y), g, TEXT);
+                y += step;
+            }
+            if self.tale != Tale::Key {
+                let b = egui::Button::new(RichText::new(format!("▶  {a}")).size(17.0)).fill(WALL.gamma_multiply(0.8));
+                if ui.put(Rect::from_center_size(pos2(mid, r.top() - 26.0), vec2(210.0, 36.0)), b).clicked() {
+                    self.go(&ctx);
+                }
+            }
+            if moving {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
             return;
         };
-        let s = &STEPS[i];
-        p.text(pos2(mid, y), Align2::CENTER_TOP, s.title, FontId::proportional(28.0), Color32::WHITE);
-        y += 44.0;
-        let extra = match i {
-            3 => press.work.map(|w| format!(" That took {} tiny instructions.", millions(w))),
-            4 if press.dots > 0 => Some(format!(" That is {} dots.", millions(press.dots))),
-            5 => Some(format!(" This screen can do it {} times a second: once every {}.", self.hz, ms(1.0 / self.hz as f64))),
-            _ => None,
+        let s = &steps[i];
+        let extra = match (self.tale, i) {
+            (Tale::Key, 3) => press.work.map(|w| format!("That took {} tiny instructions.", millions(w))),
+            (Tale::Key, 4) if press.dots > 0 => Some(format!("That is {} dots.", millions(press.dots))),
+            (Tale::Key, 5) => Some(format!("This screen can do it {} times a second: once every {}.", self.hz, ms(1.0 / self.hz as f64))),
+            _ => self.told.and_then(|t| t.extra(i)),
         };
-        let mut job = egui::text::LayoutJob::simple(format!("{}{}", s.words, extra.unwrap_or_default()), FontId::proportional(19.0), TEXT, (rect.width() - 80.0).min(760.0));
-        job.halign = egui::Align::Center;
-        let words = ctx.fonts_mut(|f| f.layout_job(job));
-        let h = words.size().y;
-        p.galley(pos2(mid, y), words, TEXT);
-        y += h.max(50.0) + 14.0;
-        let (badge, c) = match (s.measured, press.times()[i]) {
+        let title = center(s.title.into(), 25.0, Color32::WHITE, wide);
+        let words = center(format!("{} {}", s.words, extra.unwrap_or_default()), 17.0, TEXT, wide);
+        let (badge, c) = match (s.measured, times[i]) {
             (true, Some(t)) => (format!("measured just now: {}", ms(t)), GREEN),
             (true, None) => ("could not be measured this time".into(), YELLOW),
             _ => ("explained, not measured".into(), PURPLE),
         };
-        let g = p.layout_no_wrap(badge, FontId::proportional(15.0), c);
-        let r = Rect::from_center_size(pos2(mid, y + 12.0), g.size() + vec2(24.0, 10.0));
-        p.rect(r, CornerRadius::same(12), c.gamma_multiply(0.15), Stroke::new(1.0, c.gamma_multiply(0.6)), egui::StrokeKind::Inside);
-        p.galley(r.min + vec2(12.0, 5.0), g, c);
-        p.text(pos2(mid, y + 36.0), Align2::CENTER_TOP, s.source, FontId::proportional(13.0), MUTED);
+        let badge = p.layout_no_wrap(badge, FontId::proportional(13.5), c);
+        let source = p.layout_no_wrap(s.source.into(), FontId::proportional(12.5), MUTED);
+        let bar = self.parts(&press, &times);
+        let h = title.size().y + words.size().y.max(44.0) + 62.0 + if bar.is_some() { 74.0 } else { 0.0 };
+        let r = Rect::from_center_size(pos2(mid, rect.bottom() - h / 2.0 - 10.0), vec2(wide + 40.0, h));
+        back(r);
+        let mut y = r.top() + 10.0;
+        let step = title.size().y + 5.0;
+        p.galley(pos2(mid, y), title, TEXT);
+        y += step;
+        let step = words.size().y.max(44.0) + 8.0;
+        p.galley(pos2(mid, y), words, TEXT);
+        y += step;
+        let all = badge.size().x + 22.0 + 10.0 + source.size().x;
+        let chip = Rect::from_min_size(pos2(mid - all / 2.0, y), badge.size() + vec2(22.0, 8.0));
+        p.rect(chip, CornerRadius::same(12), c.gamma_multiply(0.15), Stroke::new(1.0, c.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+        p.galley(chip.min + vec2(11.0, 4.0), badge, c);
+        p.galley(pos2(chip.right() + 10.0, y + 5.0), source, MUTED);
+        if let Some((text, parts, note)) = bar {
+            self.bar(&p, Rect::from_min_max(pos2(r.left() + 20.0, y + 34.0), pos2(r.right() - 20.0, r.bottom())), i, &text, &parts, &note);
+        }
+        // Draw on while the replay runs.
+        moving |= self.held.is_none() && self.start.is_some_and(|s| s.elapsed().as_secs_f32() < STEP * steps.len() as f32);
+        if moving {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+    }
 
-        self.bar(&p, rect, &press, i);
-        // Draw on while something moves; otherwise wake up for the next step.
-        if self.held.is_none() {
-            if let Some(t) = self.start.map(|s| s.elapsed().as_secs_f32()).filter(|t| *t < STEP * 6.0) {
-                let k = t % STEP;
-                ctx.request_repaint_after(Duration::from_secs_f32(if k < MOVE { 0.03 } else { (STEP - k).max(0.01) }));
+    /// The real times to scale: a sentence, the parts, and a note.
+    #[allow(clippy::type_complexity)]
+    fn parts(&self, press: &Press, times: &[Option<f64>; 6]) -> Option<(String, Vec<(usize, f64, Color32, String)>, String)> {
+        let steps = self.steps();
+        let replay = STEP as f64 * steps.len() as f64;
+        let slower = |t: f64| replay_words(replay / t);
+        let part = |i: usize, c: Color32| Some((i, times[i]?, c, steps[i].name.to_string()));
+        match self.tale {
+            Tale::Key => {
+                let total = press.total()?;
+                let wait = 1.0 / self.hz as f64;
+                let mut note = "A blink of your eye takes about 100 ms or more.".to_string();
+                if self.past.len() > 1 {
+                    let last: Vec<String> = self.past.iter().rev().take(6).map(|t| ms(*t)).collect();
+                    note += &format!("   Your presses, newest first: {}", last.join(", "));
+                }
+                let text = format!("The real thing took {}, and then the screen's next change. This replay is {} slower.", ms(total), slower(total + wait));
+                Some((text, vec![part(2, PURPLE)?, part(3, WALL)?, part(4, GREEN)?, (5, wait, DIM, format!("one screen change: {}", ms(wait)))], note))
             }
+            Tale::Save => {
+                let v = vec![part(1, PURPLE)?, part(3, GREEN)?];
+                let total: f64 = v.iter().map(|x| x.1).sum();
+                Some((format!("The real thing took {}. This replay is {} slower.", ms(total), slower(total)), v, "The test file is already gone again.".into()))
+            }
+            Tale::Start => {
+                let v = vec![part(1, PURPLE)?, part(2, GREEN)?];
+                let total: f64 = v.iter().map(|x| x.1).sum();
+                Some((format!("From the first request to the end: {}. This replay is {} slower.", ms(total), slower(total)), v, "A big app needs much longer: it loads far more code before its window is there.".into()))
+            }
+            Tale::Far => None,
         }
     }
 
     /// The real times to scale, under the slow replay.
-    fn bar(&self, p: &egui::Painter, rect: Rect, press: &Press, step: usize) {
-        let Some(total) = press.total() else { return };
-        let wait = 1.0 / self.hz as f64;
-        let (left, w) = (rect.left() + 40.0, rect.width() - 80.0);
-        let y = rect.bottom() - 74.0;
-        let slower = (STEP * 6.0) as f64 / (total + wait);
-        p.text(pos2(left, y - 8.0), Align2::LEFT_BOTTOM, format!("The real thing took {}, and then the screen's next change. This replay is about {} times slower.", ms(total), (slower / 10.0).round() * 10.0), FontId::proportional(14.0), TEXT);
-        let mut x = left;
-        let parts = [(2, press.times()[2], PURPLE), (3, press.times()[3], WALL), (4, press.times()[4], GREEN), (5, Some(wait), DIM)];
-        for (i, t, c) in parts {
-            let len = (t.unwrap_or(0.0) / (total + wait)) as f32 * w;
-            let r = Rect::from_min_size(pos2(x, y), vec2(len.max(2.0), 20.0));
-            p.rect_filled(r, CornerRadius::same(2), if i == step { c.lerp_to_gamma(Color32::WHITE, 0.35) } else { c });
-            let label = if i == 5 { format!("one screen change: {}", ms(wait)) } else { STEPS[i].name.to_string() };
-            let g = p.layout_no_wrap(label, FontId::proportional(12.0), if i == 5 { TEXT } else { Color32::BLACK });
+    fn bar(&self, p: &egui::Painter, r: Rect, step: usize, text: &str, parts: &[(usize, f64, Color32, String)], note: &str) {
+        let total: f64 = parts.iter().map(|x| x.1).sum();
+        p.text(r.min, egui::Align2::LEFT_TOP, text, FontId::proportional(13.5), TEXT);
+        let mut x = r.left();
+        for (i, t, c, label) in parts {
+            let len = (t / total) as f32 * r.width();
+            let b = Rect::from_min_size(pos2(x, r.top() + 21.0), vec2(len.max(2.0), 18.0));
+            p.rect_filled(b, CornerRadius::same(2), if *i == step { c.lerp_to_gamma(Color32::WHITE, 0.35) } else { *c });
+            let g = p.layout_no_wrap(label.clone(), FontId::proportional(12.0), if *c == DIM { TEXT } else { Color32::BLACK });
             if g.size().x + 8.0 < len {
-                p.galley(r.center() - g.size() / 2.0, g, TEXT);
+                p.galley(b.center() - g.size() / 2.0, g, TEXT);
             }
             x += len.max(2.0);
         }
-        let mut note = "A blink of your eye takes about 100 ms or more.".to_string();
-        if self.past.len() > 1 {
-            let last: Vec<String> = self.past.iter().rev().take(6).map(|t| ms(*t)).collect();
-            note += &format!("   Your presses, newest first: {}", last.join(", "));
-        }
-        p.text(pos2(left, y + 28.0), Align2::LEFT_TOP, note, FontId::proportional(13.0), MUTED);
+        p.text(pos2(r.left(), r.top() + 43.0), egui::Align2::LEFT_TOP, note, FontId::proportional(12.0), MUTED);
     }
 
     pub fn started(&self) -> bool {
@@ -395,103 +604,27 @@ impl Journey {
     }
 
     pub fn replay(&mut self) {
-        (self.start, self.held) = (Some(Instant::now()), None);
+        (self.start, self.held, self.seen) = (Some(Instant::now()), None, None);
     }
+}
+
+fn replay_words(k: f64) -> String {
+    // Two digits are enough.
+    let d = 10f64.powf(k.max(1.0).log10().floor() - 1.0).max(1.0);
+    let n = (k / d).round() * d;
+    let mut s = format!("{n:.0}");
+    let mut i = s.len();
+    while i > 3 {
+        i -= 3;
+        s.insert(i, ',');
+    }
+    format!("about {s} times")
 }
 
 /// Step and how far into it after `t` seconds of replay; the last one stays.
-fn at(t: f32) -> (usize, f32) {
+fn at(t: f32, steps: usize) -> (usize, f32) {
     let i = (t / STEP) as usize;
-    if i >= STEPS.len() { (STEPS.len() - 1, 1.0) } else { (i, t / STEP - i as f32) }
-}
-
-/// Picture of a place, about 120 points wide. `on` goes from 0 (nothing
-/// happened yet) to 1 (its work is done).
-pub(super) fn art(p: &egui::Painter, i: usize, c: Pos2, u: f32, on: f32) {
-    let q = |x: f32, y: f32| c + vec2(x, y) * u;
-    let block = |x: f32, y: f32, w: f32, h: f32, round: u8, color: Color32| {
-        p.rect_filled(Rect::from_min_size(q(x, y), vec2(w, h) * u), CornerRadius::same(round), color);
-    };
-    let warm = |c: Color32| c.lerp_to_gamma(SUN, on);
-    match i {
-        0 => {
-            block(-60.0, -28.0, 120.0, 66.0, 8, Color32::from_rgb(44, 49, 62));
-            for (row, n) in [(0, 8), (1, 7)] {
-                for k in 0..n {
-                    block(-53.0 + row as f32 * 6.0 + k as f32 * 13.4, -21.0 + row as f32 * 15.0, 11.0, 12.0, 3, DIM);
-                }
-            }
-            // The space bar goes down at once: this is the answer to the press.
-            let down = if on > 0.0 { 3.0 } else { 0.0 };
-            block(-34.0, 12.0, 68.0, 17.0, 4, Color32::from_rgb(30, 33, 42));
-            block(-34.0, 10.0 + down, 68.0, 15.0, 4, if on > 0.0 { SUN } else { PAPER.gamma_multiply(0.7) });
-        }
-        1 => {
-            for k in 0..5 {
-                let o = -28.0 + k as f32 * 14.0;
-                for (x, y, w, h) in [(o - 2.0, -46.0, 4.0, 92.0), (-46.0, o - 2.0, 92.0, 4.0)] {
-                    block(x, y, w, h, 0, MUTED);
-                }
-            }
-            block(-38.0, -38.0, 76.0, 76.0, 6, Color32::from_rgb(40, 46, 58));
-            block(-15.0, -18.0, 30.0, 48.0, 3, warm(DIM));
-            p.circle_filled(q(9.0, 8.0), 2.5 * u, Color32::from_rgb(40, 46, 58));
-            // Knocks: rings from the door's left side.
-            for k in 0..3 {
-                let r = 8.0 + k as f32 * 8.0;
-                let a = ((on * 3.0 - k as f32) * 1.5).clamp(0.0, 1.0);
-                let ring: Vec<Pos2> = (0..=8).map(|n| std::f32::consts::PI * (0.75 + n as f32 / 16.0)).map(|t| q(-18.0 + r * t.cos(), 6.0 + r * t.sin())).collect();
-                p.add(Shape::line(ring, Stroke::new(2.5 * u, SUN.gamma_multiply(a))));
-            }
-        }
-        2 => {
-            // A post office with a clock, and the letter.
-            p.add(Shape::convex_polygon(vec![q(-52.0, -18.0), q(0.0, -48.0), q(52.0, -18.0)], Color32::from_rgb(120, 96, 170), Stroke::NONE));
-            block(-46.0, -18.0, 92.0, 58.0, 0, Color32::from_rgb(86, 70, 128));
-            p.circle_filled(q(0.0, -26.0), 9.0 * u, PAPER);
-            let t = on * std::f32::consts::TAU;
-            p.line_segment([q(0.0, -26.0), q(7.0 * t.sin(), -26.0 - 7.0 * t.cos())], Stroke::new(1.5, Color32::BLACK));
-            let x = -22.0 + 34.0 * on;
-            block(x - 14.0, 4.0, 32.0, 22.0, 2, if on > 0.0 { SUN } else { DIM });
-            p.add(Shape::line(vec![q(x - 14.0, 4.0), q(x + 2.0, 16.0), q(x + 18.0, 4.0)], Stroke::new(1.5, Color32::from_rgb(86, 70, 128))));
-        }
-        3 => {
-            p.add(Shape::convex_polygon(vec![q(-48.0, -12.0), q(0.0, -50.0), q(48.0, -12.0)], Color32::from_rgb(133, 183, 235), Stroke::NONE));
-            block(-40.0, -12.0, 80.0, 52.0, 0, WALL);
-            for (x, y) in [(-30.0, -4.0), (12.0, -4.0), (-30.0, 18.0)] {
-                block(x, y, 18.0, 15.0, 1, Color32::from_rgb(20, 36, 62).lerp_to_gamma(SUN, on));
-            }
-            block(12.0, 16.0, 18.0, 24.0, 1, Color32::from_rgb(24, 60, 110));
-        }
-        4 => {
-            // An easel whose dots get their colors one after the other.
-            for x in [-30.0, 30.0] {
-                p.line_segment([q(x * 0.6, -20.0), q(x, 44.0)], Stroke::new(4.0 * u, Color32::from_rgb(133, 96, 60)));
-            }
-            block(-44.0, -44.0, 88.0, 66.0, 3, PAPER);
-            let colors = [RED, SUN, GREEN, ACCENT, BLUE, PURPLE];
-            for k in 0..24 {
-                let (x, y) = ((k % 6) as f32 * 13.4, (k / 6) as f32 * 15.0);
-                if (k as f32) < on * 24.0 {
-                    block(-40.0 + x, -40.0 + y, 11.5, 12.5, 2, colors[(k * 5 + k / 6) % 6]);
-                }
-            }
-        }
-        _ => {
-            block(-6.0, 26.0, 12.0, 14.0, 0, DIM);
-            block(-24.0, 38.0, 48.0, 5.0, 2, DIM);
-            block(-56.0, -44.0, 112.0, 72.0, 5, Color32::from_rgb(44, 49, 62));
-            block(-51.0, -39.0, 102.0, 62.0, 2, Color32::from_rgb(12, 16, 26).lerp_to_gamma(Color32::from_rgb(40, 70, 110), on));
-            if on > 0.0 {
-                for k in 0..8 {
-                    let t = k as f32 * std::f32::consts::TAU / 8.0;
-                    let d = |r: f32| q(r * t.cos(), -8.0 + r * t.sin());
-                    p.line_segment([d(10.0), d(10.0 + 16.0 * on)], Stroke::new(3.0 * u, SUN));
-                }
-                p.circle_filled(q(0.0, -8.0), 9.0 * u, SUN);
-            }
-        }
-    }
+    if i >= steps { (steps - 1, 1.0) } else { (i, t / STEP - i as f32) }
 }
 
 #[cfg(test)]
@@ -515,18 +648,27 @@ mod tests {
     #[test]
     fn every_step_says_what_and_how_it_knows() {
         let p = Press { stamped: Some(1.0), arrived: Some(1.1), drawn: Some(1.2), painted: Some(1.3), ..Press::default() };
-        for (s, t) in STEPS.iter().zip(p.times()) {
-            assert!(s.words.len() > 40 && s.source.len() > 20, "{}", s.name);
-            assert_eq!(s.measured, t.is_some(), "{}: the badge fits the data", s.name);
+        let saved = Told::Saved(probe::Saved { handed: 1e-4, safe: 4e-3, bytes: 1 << 20 });
+        let started = Told::Started(probe::Started { pid: 5, made: 1e-3, lived: 1e-3, worked: 1e-3 });
+        let far = Told::Far(probe::Far { small: 1e-9, big: 5e-9, memory: 1e-7, ssd: Some(1e-4) });
+        for (tale, times) in [(Tale::Key, p.times()), (Tale::Save, saved.times()), (Tale::Start, started.times()), (Tale::Far, far.times())] {
+            for (s, t) in tale.steps().iter().zip(times) {
+                assert!(s.words.len() > 40 && s.source.len() > 20, "{}", s.name);
+                assert_eq!(s.measured, t.is_some(), "{tale:?} {}: the badge fits the data", s.name);
+            }
         }
+        assert_eq!(far.extra(2).unwrap(), "If the pocket took one second, this would take 2 minutes.");
+        assert_eq!(saved.extra(3).unwrap(), "It took 40 times as long as handing it over.");
+        assert_eq!((human(5.0), human(100_000.0), human(400_000.0)), ("5 seconds".into(), "28 hours".into(), "5 days".into()));
     }
 
     #[test]
     fn replay_goes_through_all_steps_and_stops() {
-        assert_eq!(at(0.0), (0, 0.0));
-        assert_eq!(at(STEP * 2.5).0, 2);
-        assert_eq!(at(STEP * 6.0), (5, 1.0));
-        assert_eq!(at(1e6), (5, 1.0));
+        assert_eq!(at(0.0, 6), (0, 0.0));
+        assert_eq!(at(STEP * 2.5, 6).0, 2);
+        assert_eq!(at(STEP * 6.0, 6), (5, 1.0));
+        assert_eq!(at(1e6, 4), (3, 1.0));
+        assert_eq!((replay_words(1234.0), replay_words(5_678_901.0)), ("about 1,200 times".into(), "about 5,700,000 times".into()));
     }
 
     #[test]
@@ -535,7 +677,7 @@ mod tests {
         std::hint::black_box((0..2_000_000u64).fold(0, |a, b| a ^ std::hint::black_box(b)));
         assert!(sys::uptime() > t);
         assert!(sys::instructions().unwrap() - n > 2_000_000);
-        assert_eq!((ms(0.0043).as_str(), ms(0.0166).as_str()), ("4.3 ms", "17 ms"));
+        assert_eq!([0.0043, 0.0166, 0.00015, 2e-5, 1.2e-9, 1.1e-7].map(ms), ["4.3 ms", "17 ms", "0.15 ms", "20 µs", "1.2 ns", "110 ns"]);
         assert_eq!((millions(14_200_000).as_str(), millions(800).as_str()), ("14.2 million", "1 thousand"));
     }
 }

@@ -8,6 +8,7 @@ mod inside;
 mod journey;
 mod keys;
 mod machine;
+mod sets;
 mod lens;
 mod memmap;
 mod pointers;
@@ -212,9 +213,12 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 }
                 g.set_view(View::City);
             }
-            // Test hook: open the key press journey.
-            if std::env::var_os("DISKCLEAN_JOURNEY").is_some() {
-                g.city.journey = Some(journey::Journey::open());
+            // Test hook: open a journey (save, start, far; anything else is the key press).
+            if let Ok(which) = std::env::var("DISKCLEAN_JOURNEY") {
+                let tale = [journey::Tale::Save, journey::Tale::Start, journey::Tale::Far].into_iter().find(|t| format!("{t:?}").to_lowercase() == which);
+                let mut j = journey::Journey::open(tale.unwrap_or(journey::Tale::Key));
+                j.go(&cc.egui_ctx);
+                g.city.journey = Some(j);
                 g.set_view(View::City);
             }
             // Test hook: open the machine under the city.
