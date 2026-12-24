@@ -73,6 +73,12 @@ cat > "$helper/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# The demo program of the Pointers view. `get-task-allow` lets diskclean read
+# the memory of this one program; without it macOS refuses.
+lab="$app/Contents/Helpers/diskclean-lab"
+put target/release/diskclean-lab "$lab"
+sh assets/sign_lab.sh "$lab"
+
 # Ad-hoc signatures so macOS runs the copied binaries (inner app first).
 codesign --force --sign - "$helper" >/dev/null 2>&1 || true
 codesign --force --sign - "$app" >/dev/null 2>&1 || true

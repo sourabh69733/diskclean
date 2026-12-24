@@ -3,6 +3,17 @@ name = "diskclean"
 version = "0.11.0"
 edition = "2021"
 description = "See where disk space goes on macOS and clean it safely"
+default-run = "diskclean"
+
+[[bin]]
+name = "diskclean"
+path = "src/main.rs"
+
+# The small program watched by the Pointers view.
+[[bin]]
+name = "diskclean-lab"
+path = "src/bin/diskclean-lab/main.rs"
+required-features = ["gui"]
 
 [dependencies]
 eframe = { version = "0.38", optional = true }
