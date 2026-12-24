@@ -111,6 +111,24 @@ pick Quit in its menu; the next time you open the app it comes back.
 - **Docker > Images**: every image with size, age and whether a container uses
   it, with a Delete button (`docker rmi`, asks first) for unused ones.
 
+## City view (⌘0)
+
+Your Mac as a small live city. Each building is an app and its height is the
+app's memory: blue is in RAM, gray ("lights off") is compressed or swapped out.
+The green warehouses are its files on disk, and trucks on the road are real disk
+traffic (the legend says how much one truck carries). A roof light means it is
+using CPU. Apps under 20 MB are counted but not drawn.
+
+- Click a building to open that app: one building per process. New processes
+  rise, and ones that quit sink.
+- Click a process to go inside: its memory in address order, one square per
+  block. Orange squares are in a region that just grew or shrank.
+- Click a warehouse to browse the folder. Esc goes back out.
+
+It shows sizes and page states, never what is in the memory. macOS does not
+allow the inside view for system processes, and keeps some app folders private;
+those are shown as locked. Memory and disk have separate height scales.
+
 ## Battery, heat and memory blame
 
 ```bash
@@ -236,7 +254,7 @@ runs one tool by hand.
 
 | Keys | What |
 |---|---|
-| ⌘1 … ⌘9 | Switch view (⌘9 is Ask AI) |
+| ⌘1 … ⌘0 | Switch view (⌘9 is Ask AI, ⌘0 is City) |
 | ⌘F | Filter apps and processes by name |
 | Esc | Leave or clear the filter, close a popup, go up a folder in Browse |
 | ↑ ↓ | Select a row in Apps, Processes or Browse |
