@@ -8,6 +8,10 @@ extern "C" {
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
     #[cfg(feature = "gui")]
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut Region, size: i32) -> i32;
+    #[cfg(feature = "gui")]
+    fn proc_listallpids(buffer: *mut u32, size: i32) -> i32;
+    #[cfg(feature = "gui")]
+    fn mach_timebase_info(out: *mut u32) -> i32;
 }
 
 /// `struct proc_regioninfo`: one mapped range of a process. Counts are in pages.
@@ -55,6 +59,42 @@ pub fn footprint(pid: u32) -> Option<u64> {
     // SAFETY: flavor 0 writes one rusage_info_v0 (96 bytes) into a 96-byte buffer.
     let r = unsafe { proc_pid_rusage(pid as i32, 0, buf.as_mut_ptr()) };
     (r == 0 && buf[9] > 0).then_some(buf[9])
+}
+
+/// CPU time a process has used so far, and when it started (both in kernel
+/// clock ticks). None for processes of other users.
+#[cfg(feature = "gui")]
+pub fn cpu_ticks(pid: u32) -> Option<(u64, u64)> {
+    let mut buf = [0u64; 12];
+    // SAFETY: flavor 0 writes one rusage_info_v0 (96 bytes) into a 96-byte buffer.
+    let r = unsafe { proc_pid_rusage(pid as i32, 0, buf.as_mut_ptr()) };
+    // After the 16-byte uuid: user time, system time, ..., start time.
+    (r == 0).then(|| (buf[2] + buf[3], buf[10]))
+}
+
+/// Nanoseconds in one kernel clock tick.
+#[cfg(feature = "gui")]
+pub fn tick_ns() -> f64 {
+    let mut t = [0u32; 2];
+    // SAFETY: the kernel writes two u32 (numerator, denominator).
+    unsafe { mach_timebase_info(t.as_mut_ptr()) };
+    if t[1] == 0 { 1.0 } else { t[0] as f64 / t[1] as f64 }
+}
+
+/// Every running process.
+#[cfg(feature = "gui")]
+pub fn pids() -> Vec<u32> {
+    let mut v = vec![0u32; 4096];
+    loop {
+        // SAFETY: the kernel writes at most the given number of bytes.
+        let n = unsafe { proc_listallpids(v.as_mut_ptr(), (v.len() * 4) as i32) }.max(0) as usize;
+        if n < v.len() {
+            v.truncate(n);
+            return v;
+        }
+        // Full: there may be more.
+        v = vec![0; v.len() * 2];
+    }
 }
 
 pub fn uid() -> u32 {

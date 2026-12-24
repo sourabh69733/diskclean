@@ -13,6 +13,8 @@ mod guard;
 mod history;
 #[cfg(feature = "gui")]
 mod lab;
+#[cfg(feature = "gui")]
+mod live;
 mod mcp;
 mod monitor;
 mod past;
