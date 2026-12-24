@@ -100,6 +100,13 @@ fn local(t: i64) -> Tm {
     tm
 }
 
+/// Hour of the day now, with its minutes: 14.5 is half past two.
+#[cfg(feature = "gui")]
+pub fn hour() -> f32 {
+    let a = local(sys::now());
+    a.hour as f32 + a.min as f32 / 60.0
+}
+
 /// "14:05", or "Mon 14:05" when not today.
 pub fn clock(t: i64) -> String {
     let a = local(t);

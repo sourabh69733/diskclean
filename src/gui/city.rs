@@ -1,33 +1,28 @@
 //! City view: memory as buildings, processes as windows that light up while
-//! they work, disk as warehouses, disk traffic as trucks.
+//! they work, disk as warehouses, disk traffic as trucks, network traffic as
+//! balloons, and people for programs that start and quit.
 //! "Whole Mac" has one building per app; an app's city has one per process,
 //! and clicking a process shows its memory block by block.
 
+use super::town::{self, Block, Depot, Home, Pick, Plan, Town};
 use super::*;
 use crate::live::{Level, Live};
-use crate::scan;
-use egui::{pos2, Align2, FontId, Pos2, Rect, Shape};
+use crate::moves::{self, Kind, Move};
+use crate::{net, scan, signs};
+use egui::{pos2, Align2, FontId, Pos2, Rect};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const COLS: usize = 10;
-/// Distance between buildings, in building widths.
-const PITCH: f32 = 1.25;
-const MAX_BUILDINGS: usize = 60;
-/// Apps below this have no building in the whole-Mac city.
+/// Apps below this live in a cottage in the whole-Mac city.
 const SMALL: u64 = 20 << 20;
-const RAM: [Color32; 3] = [Color32::from_rgb(133, 183, 235), Color32::from_rgb(55, 138, 221), Color32::from_rgb(24, 95, 165)];
-const DARK: [Color32; 3] = [Color32::from_rgb(110, 110, 118), Color32::from_rgb(76, 76, 84), Color32::from_rgb(56, 56, 64)];
-const STORE: [Color32; 3] = [Color32::from_rgb(93, 202, 165), Color32::from_rgb(29, 158, 117), Color32::from_rgb(15, 110, 86)];
-const LOCKED: [Color32; 3] = [Color32::from_rgb(70, 74, 86), Color32::from_rgb(56, 60, 70), Color32::from_rgb(46, 50, 60)];
-const TRUCK: [Color32; 3] = [Color32::from_rgb(250, 199, 117), Color32::from_rgb(239, 159, 39), Color32::from_rgb(186, 117, 23)];
-/// A window with nobody working behind it, and one with somebody.
-const UNLIT: Color32 = Color32::from_rgb(20, 36, 62);
-const LIT: Color32 = Color32::from_rgb(255, 226, 125);
-/// Ground floor of every building, in building widths: room for windows.
-const BASE: f32 = 0.55;
-const GROUND: Color32 = Color32::from_rgb(26, 29, 37);
-const ROAD: Color32 = Color32::from_rgb(48, 52, 62);
+const DARK: Color32 = Color32::from_rgb(110, 110, 118);
+const LIT: Color32 = Color32::from_rgb(255, 210, 120);
+const OUT: Color32 = Color32::from_rgb(255, 150, 50);
+const INN: Color32 = Color32::from_rgb(90, 180, 255);
+/// The town hall: the many small programs of macOS itself.
+const HALL: &str = "macOS";
+/// How long somebody new waits for their house to appear.
+const WAIT: Duration = Duration::from_millis(1300);
 
 /// One building's data: an app, or a process of the open app.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -67,11 +62,9 @@ struct Tower {
     inn: f32,
 }
 
-struct Truck {
-    from: f32,
-    /// 0 at the building, 1 at the warehouses.
-    at: f32,
-    out: bool,
+struct Cottage {
+    load: Load,
+    lit: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -90,13 +83,33 @@ struct Shared {
     stores: Option<(String, Vec<Store>)>,
 }
 
+/// Where somebody lives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Spot {
+    Lot(usize),
+    Cottage(usize),
+}
+
+/// Where a click leads.
+#[derive(Clone, Debug)]
+enum Dest {
+    App(String),
+    Process(u32, String),
+}
+
+/// An app's picture: its place in the picture book, and its color.
+struct Face {
+    slot: Option<u32>,
+    color: stage::V3,
+}
+
 #[derive(Default)]
 pub(super) struct City {
     /// Open app; None is the whole Mac.
     app: Option<String>,
     inside: Option<(u32, String)>,
     towers: Vec<Tower>,
-    trucks: Vec<Truck>,
+    cottages: Vec<Option<Cottage>>,
     hidden: (usize, u64),
     seen: Option<Instant>,
     frame: Option<Instant>,
@@ -108,15 +121,114 @@ pub(super) struct City {
     stores_busy: Arc<AtomicBool>,
     map: memmap::MemMap,
     live: Live,
+    town: Town,
+    spots: HashMap<u32, Spot>,
+    by_app: HashMap<String, Spot>,
+    moves: moves::Feed,
+    waiting: Vec<(Move, Instant)>,
+    ticker: Ticker,
+    net: net::Feed,
+    /// Network bytes a second, smoothed, and what waits for a balloon.
+    flow: f32,
+    parcels: HashMap<Option<Spot2>, (f32, f32)>,
+    signs: signs::Feed,
+    faces: HashMap<String, Face>,
+    pictures: Vec<(u32, Arc<Vec<u8>>)>,
+    dive: Option<(f32, Dest)>,
+    /// Light: 0 as outside, then day, evening, night.
+    sky: u8,
     /// Open journey; it covers the city.
     pub journey: Option<journey::Journey>,
     /// Open floor below the city: the chip.
     pub machine: Option<machine::View>,
 }
 
+/// `Spot` as a key.
+type Spot2 = (bool, usize);
+
+fn key(s: Spot) -> Spot2 {
+    match s {
+        Spot::Lot(i) => (true, i),
+        Spot::Cottage(i) => (false, i),
+    }
+}
+
 /// Brightness of a window for each level of work.
 fn glow(l: Level) -> f32 {
     [0.0, 0.7, 0.8, 0.9, 1.0][l.min(4) as usize]
+}
+
+/// Part of macOS that is not an app a person opens.
+fn is_system(exe: &str) -> bool {
+    // Root's processes hide their path.
+    exe.is_empty() || (["/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/Library/Apple/"].iter().any(|d| exe.starts_with(d)) && !exe.contains(".app/"))
+}
+
+/// The line that says who came and who went.
+#[derive(Default)]
+pub(super) struct Ticker {
+    now: Option<(String, Instant)>,
+    next: Option<(u8, String)>,
+    /// Starts and quits with their time, for the count.
+    seen: std::collections::VecDeque<(Instant, bool)>,
+}
+
+impl Ticker {
+    const HOLD: Duration = Duration::from_millis(2200);
+    const SPAN: Duration = Duration::from_secs(10);
+
+    fn hear(&mut self, m: &Move, more: bool, at: Instant) {
+        for (kind, started) in [(Kind::Out, true), (Kind::In, false)] {
+            if m.kind != kind {
+                self.seen.push_back((at, started));
+            }
+        }
+        let (rank, text) = say(m, more);
+        if self.next.as_ref().is_none_or(|n| rank >= n.0) {
+            self.next = Some((rank, text));
+        }
+    }
+
+    /// What to show now: the line, and how many came and went lately.
+    fn show(&mut self, at: Instant) -> (Option<&str>, usize, usize) {
+        while self.seen.front().is_some_and(|(t, _)| at.duration_since(*t) > Self::SPAN) {
+            self.seen.pop_front();
+        }
+        if self.now.as_ref().is_none_or(|(_, t)| at.duration_since(*t) > Self::HOLD) {
+            if let Some((_, text)) = self.next.take() {
+                self.now = Some((text, at));
+            } else if self.now.as_ref().is_some_and(|(_, t)| at.duration_since(*t) > Self::HOLD * 3) {
+                self.now = None;
+            }
+        }
+        let came = self.seen.iter().filter(|s| s.1).count();
+        (self.now.as_ref().map(|n| n.0.as_str()), came, self.seen.len() - came)
+    }
+}
+
+/// A plain sentence for a move, and how interesting it is. `more`: other
+/// processes of the same app are still there.
+fn say(m: &Move, more: bool) -> (u8, String) {
+    let app = |w: &moves::Who| if w.app.is_empty() { w.name.clone() } else { w.app.clone() };
+    let who = if m.who.name.is_empty() { "A program".to_string() } else { app(&m.who) };
+    let helper = !m.who.app.is_empty() && m.who.app == m.by.app;
+    let known = !m.who.name.is_empty() && m.who.app != m.who.name;
+    let by = if m.by.name.is_empty() || m.by.name == "launchd" { HALL.to_string() } else { app(&m.by) };
+    let lived = m.lived.map(|d| match d.as_millis() {
+        ms if ms < 1000 => format!("{ms} ms"),
+        ms if ms < 90_000 => format!("{} s", ms / 1000),
+        ms => dur(ms as u64 / 1000),
+    });
+    match m.kind {
+        Kind::In if helper => (3, format!("{who} started a helper")),
+        Kind::In => (4 + known as u8, format!("{by} started {who}")),
+        Kind::Visit => {
+            let what = if helper { "a helper".to_string() } else if m.who.name.is_empty() { "a program".into() } else { m.who.name.clone() };
+            (1, format!("{by} ran {what}{}", lived.map_or(String::new(), |l| format!(", done in {l}"))))
+        }
+        Kind::Out if helper || more => (2, format!("A helper of {who} finished{}", lived.map_or(String::new(), |l| format!(" after {l}")))),
+        Kind::Out => (3 + known as u8, format!("{who} quit{}", lived.map_or(String::new(), |l| format!(" after {l}")))),
+    }
 }
 
 impl Tower {
@@ -145,10 +257,16 @@ impl City {
     pub fn open(&mut self, app: Option<String>) {
         if self.app != app {
             self.towers.clear();
-            self.trucks.clear();
+            self.cottages.clear();
+            self.waiting.clear();
+            self.parcels.clear();
+            self.spots.clear();
+            self.by_app.clear();
             self.top = 0.0;
             self.seen = None;
+            self.town = Town::new(if app.is_some() { Plan::new(2, 1) } else { Plan::new(3, 2) });
         }
+        self.dive = None;
         self.app = app;
         self.inside = None;
     }
@@ -171,16 +289,21 @@ impl City {
     }
 
     /// Takes new loads: known buildings get new targets, new ones take the
-    /// first free lot, missing ones start to sink.
+    /// first free lot, missing ones start to sink. Small ones get a cottage.
     fn update(&mut self, loads: Vec<Load>) {
         let mut loads = loads;
         loads.sort_by(|a, b| b.mem.cmp(&a.mem));
-        // Small apps would only be flat tiles. A standing one may shrink a bit
-        // more before it goes, so that it does not come and go at the limit.
-        let big = |l: &Load| self.app.is_some() || l.mem >= if self.towers.iter().any(|t| !t.gone && t.load.key == l.key) { SMALL * 3 / 4 } else { SMALL };
+        // A standing one may shrink a bit more before it goes, so that it does
+        // not come and go at the limit.
+        let big = |l: &Load| self.app.is_some() || l.key == HALL || l.mem >= if self.towers.iter().any(|t| !t.gone && t.load.key == l.key) { SMALL * 3 / 4 } else { SMALL };
         let (mut loads, mut rest): (Vec<Load>, Vec<Load>) = loads.into_iter().partition(big);
-        rest.extend(loads.split_off(loads.len().min(MAX_BUILDINGS)));
-        self.hidden = (rest.len(), rest.iter().map(|l| l.mem).sum());
+        if self.app.is_some() && loads.len() > self.town.plan.room().0 {
+            let camera = self.town.camera;
+            self.town.set_plan(Plan::new(Plan::rings(loads.len()), 1));
+            self.town.camera = camera;
+        }
+        // One lot stays free for somebody who moves in while another one sinks.
+        rest.splice(0..0, loads.split_off(loads.len().min(self.town.plan.room().0 - 1)));
         let mut new: HashMap<String, Load> = loads.iter().map(|l| (l.key.clone(), l.clone())).collect();
         for t in &mut self.towers {
             match new.remove(&t.load.key) {
@@ -209,6 +332,46 @@ impl City {
             t.move_in();
             self.towers.push(t);
         }
+        self.settle(rest);
+        self.spots.clear();
+        self.by_app.clear();
+        for t in self.towers.iter().filter(|t| !t.gone) {
+            self.by_app.insert(t.load.key.clone(), Spot::Lot(t.slot));
+            self.spots.extend(t.load.pids.iter().map(|p| (*p, Spot::Lot(t.slot))));
+        }
+        for (i, c) in self.cottages.iter().enumerate() {
+            if let Some(c) = c {
+                self.by_app.insert(c.load.key.clone(), Spot::Cottage(i));
+                self.spots.extend(c.load.pids.iter().map(|p| (*p, Spot::Cottage(i))));
+            }
+        }
+    }
+
+    /// Gives the small ones a cottage; each keeps its own.
+    fn settle(&mut self, rest: Vec<Load>) {
+        let mut new: HashMap<String, Load> = rest.iter().map(|l| (l.key.clone(), l.clone())).collect();
+        for c in &mut self.cottages {
+            match c.as_ref().and_then(|c| new.remove(&c.load.key)) {
+                Some(l) => c.as_mut().unwrap().load = l,
+                None => *c = None,
+            }
+        }
+        self.hidden = (0, 0);
+        for l in rest {
+            let Some(l) = new.remove(&l.key) else { continue };
+            match self.cottages.iter().position(Option::is_none) {
+                Some(i) => self.cottages[i] = Some(Cottage { load: l, lit: 0.0 }),
+                None if self.cottages.len() < self.town.plan.room().1 && self.app.is_none() => self.cottages.push(Some(Cottage { load: l, lit: 0.0 })),
+                None => self.hidden = (self.hidden.0 + 1, self.hidden.1 + l.mem),
+            }
+        }
+    }
+
+    fn door(&self, s: Spot) -> [f32; 2] {
+        match s {
+            Spot::Lot(i) => self.town.plan.lot(i),
+            Spot::Cottage(i) => self.town.plan.home(i),
+        }
     }
 
     /// Moves buildings and trucks by `dt` seconds. True while something moves.
@@ -231,53 +394,143 @@ impl City {
             }
             t.out += t.load.write as f32 * dt / unit;
             t.inn += t.load.read as f32 * dt / unit;
-            let from = lot(t.slot).0 + 0.5;
-            while t.out >= 1.0 {
-                t.out -= 1.0;
-                self.trucks.push(Truck { from, at: 0.0, out: true });
-            }
-            while t.inn >= 1.0 {
-                t.inn -= 1.0;
-                self.trucks.push(Truck { from, at: 1.0, out: false });
+            for (n, out) in [(&mut t.out, true), (&mut t.inn, false)] {
+                while *n >= 1.0 {
+                    *n -= 1.0;
+                    self.town.truck(t.slot, out);
+                }
             }
         }
         self.towers.retain(|t| !t.gone || t.shown > 0.0 || t.grown > 0.0);
-        for t in &mut self.trucks {
-            t.at += if t.out { dt } else { -dt } / 4.0;
-        }
-        self.trucks.retain(|t| (0.0..=1.0).contains(&t.at));
         let top = self.towers.iter().map(|t| t.load.mem).max().unwrap_or(0).max(64 << 20) as f32;
         self.top = if self.top == 0.0 { top } else { self.top + (top - self.top) * k };
-        moving || !self.trucks.is_empty()
+        self.town.step(dt) || moving
     }
 
     /// Fades windows toward what their process does now: on quickly, off
     /// slower. True while one is still changing.
     fn fade(&mut self, dt: f32, level: impl Fn(u32) -> Level) -> bool {
         let mut moving = false;
-        for w in self.towers.iter_mut().flat_map(|t| &mut t.windows) {
-            let to = w.pid.map_or(0.0, |p| glow(level(p)));
-            if w.lit != to {
-                w.lit = if w.lit < to { (w.lit + dt * 6.0).min(to) } else { (w.lit - dt * 2.0).max(to) };
+        let mut to = |lit: &mut f32, to: f32| {
+            if *lit != to {
+                *lit = if *lit < to { (*lit + dt * 6.0).min(to) } else { (*lit - dt * 2.0).max(to) };
                 moving = true;
             }
+        };
+        for w in self.towers.iter_mut().flat_map(|t| &mut t.windows) {
+            to(&mut w.lit, w.pid.map_or(0.0, |p| glow(level(p))));
+        }
+        for c in self.cottages.iter_mut().flatten() {
+            to(&mut c.lit, c.load.pids.iter().map(|p| glow(level(*p))).fold(0.0, f32::max));
         }
         moving
     }
-}
 
-/// How `n` windows fit on the two visible sides of a building `h` pixels high
-/// and `u` wide a side: columns a side, rows, processes behind each window.
-fn grid(n: usize, u: f32, h: f32) -> (usize, usize, usize) {
-    let rows = |c: usize| ((h - 3.0) / (u / c as f32 * 1.1)).max(1.0) as usize;
-    let most = ((u / 4.0) as usize).clamp(3, 9);
-    let c = (3..=most).find(|c| 2 * c * rows(*c) >= n).unwrap_or(most);
-    (c, rows(c), n.div_ceil(2 * c * rows(c)).max(1))
-}
+    /// Lets people walk for programs that started or quit.
+    fn walk(&mut self, news: Vec<Move>, now: Instant) {
+        for m in news {
+            let ours = |w: &moves::Who| self.app.as_ref().is_none_or(|a| &w.app == a);
+            if !ours(&m.who) && !ours(&m.by) {
+                continue;
+            }
+            let more = self.spots.iter().any(|(p, s)| *p != m.who.pid && self.by_app.get(&m.who.app) == Some(s)) || self.app.as_ref() == Some(&m.who.app);
+            self.ticker.hear(&m, more, now);
+            self.waiting.push((m, now));
+        }
+        let place = |w: &moves::Who| self.spots.get(&w.pid).or_else(|| self.by_app.get(&w.app)).copied();
+        let mut go = Vec::new();
+        self.waiting.retain(|(m, since)| {
+            let (own, by) = (place(&m.who), place(&m.by).or(if m.by.name == "launchd" { self.by_app.get(HALL).copied() } else { None }));
+            if m.kind == Kind::In && own.is_none() && now.duration_since(*since) < WAIT {
+                return true;
+            }
+            go.push((m.clone(), own, by));
+            false
+        });
+        for (m, own, by) in go {
+            let color = self.faces.get(&m.who.app).or_else(|| self.faces.get(&m.by.app)).map_or_else(|| town::hue(town::seed(&m.who.name)), |f| f.color);
+            let gate = self.town.plan.gate();
+            let (from, to, comes) = match (m.kind, own, by) {
+                (Kind::In, Some(o), b) => (b.map_or(gate, |b| self.door(b)), self.door(o), true),
+                // Nowhere to live: once around the block of whoever sent it.
+                (Kind::In | Kind::Visit, _, Some(b)) => (self.door(b), self.door(b), true),
+                (Kind::Out, Some(o), _) => (self.door(o), gate, false),
+                _ => continue,
+            };
+            self.town.walk(from, to, comes, color, &m.who.name);
+        }
+    }
 
-/// Ground position of a lot.
-fn lot(slot: usize) -> (f32, f32) {
-    ((slot % COLS) as f32 * PITCH, (slot / COLS) as f32 * PITCH)
+    /// Fills balloons with what the network carried in the last second.
+    fn send(&mut self, secs: Vec<net::Bytes>, unit: f32) {
+        for s in secs {
+            let mut all = 0.0;
+            for (pid, (i, o)) in s {
+                let Some(at) = self.spots.get(&pid) else { continue };
+                all += (i + o) as f32;
+                let p = self.parcels.entry(Some(key(*at))).or_default();
+                p.0 += i as f32 / unit;
+                p.1 += o as f32 / unit;
+            }
+            self.flow += (all - self.flow) * 0.5;
+        }
+        let mut go = Vec::new();
+        for (at, p) in &mut self.parcels {
+            for (n, up) in [(&mut p.0, false), (&mut p.1, true)] {
+                // A full second at once would be a swarm: at most three.
+                let full = n.floor();
+                *n -= full;
+                go.extend((0..(full as usize).min(3)).map(|_| (*at, up)));
+            }
+        }
+        for (at, up) in go {
+            let Some((lot, i)) = at else { continue };
+            let spot = if lot { Spot::Lot(i) } else { Spot::Cottage(i) };
+            let roof = self.towers.iter().find(|t| lot && t.slot == i).map_or(0.4, |t| self.block(t, &signs::Signs::default()).size().1 + 0.2);
+            self.town.balloon(self.door(spot), roof, up);
+        }
+    }
+
+    fn block<'a>(&self, t: &'a Tower, signs: &signs::Signs) -> Block<'a> {
+        let face = self.faces.get(&t.load.key);
+        let seed = town::seed(&t.load.key);
+        Block {
+            slot: t.slot,
+            share: t.shown / self.top.max(1.0),
+            grown: t.grown,
+            packed: (t.load.dark as f32 / t.load.mem.max(1) as f32).min(1.0),
+            lit: t.windows.iter().map(|w| w.lit).collect(),
+            seed,
+            color: face.map_or_else(|| town::hue(town::seed(&t.load.name)), |f| f.color),
+            icon: face.and_then(|f| f.slot),
+            name: &t.load.name,
+            gpu: t.load.pids.iter().filter_map(|p| signs.gpu.get(p)).sum(),
+            sound: t.load.pids.iter().any(|p| signs.sound.contains(p)),
+            hall: t.load.key == HALL,
+        }
+    }
+
+    /// Fetches the picture of one app a frame. True while some are missing.
+    fn look_up(&mut self, procs: &[monitor::Proc]) -> bool {
+        let Some(t) = self.towers.iter().find(|t| !t.gone && !self.faces.contains_key(&t.load.key)) else { return false };
+        let app = self.app.as_ref().unwrap_or(&t.load.key);
+        let bundle = |exe: &str| exe.find(".app/").map(|i| exe[..i + 4].to_string());
+        // In an app's own city only its main program wears the picture.
+        let main = self.app.is_none() || self.towers.iter().all(|o| o.load.mem <= t.load.mem);
+        let path = procs.iter().filter(|p| &p.app == app).filter_map(|p| bundle(&p.exe)).min_by_key(String::len).filter(|_| main);
+        let px = path.and_then(|p| signs::icon(&p, stage::ICON));
+        let color = px.as_ref().map_or_else(|| town::hue(town::seed(&t.load.name)), |px| signs::icon_color(px).map(|c| c.powf(2.2)));
+        let slot = px.and_then(|px| {
+            let used = self.faces.values().filter(|f| f.slot.is_some()).count() as u32;
+            // The book is full: this one goes without.
+            (used < 64).then(|| {
+                self.pictures.push((used, Arc::new(px)));
+                used
+            })
+        });
+        self.faces.insert(t.load.key.clone(), Face { slot, color });
+        true
+    }
 }
 
 /// Bytes one truck carries: the smallest round size that keeps the road under
@@ -373,84 +626,6 @@ fn measure_stores(app: &str, exe: &str) -> Vec<Store> {
     v
 }
 
-/// Screen geometry: `u` pixels per ground unit, `o` where lot (0, 0) starts.
-#[derive(Clone, Copy)]
-struct Iso {
-    u: f32,
-    o: Pos2,
-}
-
-#[derive(Clone, Copy)]
-struct Boxy {
-    x: f32,
-    y: f32,
-    w: f32,
-    d: f32,
-}
-
-impl Iso {
-    fn at(&self, x: f32, y: f32, z: f32) -> Pos2 {
-        pos2(self.o.x + (x - y) * self.u, self.o.y + (x + y) * self.u / 2.0 - z)
-    }
-
-    fn ground(&self, p: &egui::Painter, b: Boxy, c: Color32) {
-        let (x, y) = (b.x + b.w, b.y + b.d);
-        p.add(Shape::convex_polygon(vec![self.at(b.x, b.y, 0.0), self.at(x, b.y, 0.0), self.at(x, y, 0.0), self.at(b.x, y, 0.0)], c, Stroke::NONE));
-    }
-
-    /// A box from height `lo` to `hi` (pixels): roof, left and right side.
-    fn solid(&self, p: &egui::Painter, b: Boxy, lo: f32, hi: f32, c: [Color32; 3]) {
-        let (x, y) = (b.x + b.w, b.y + b.d);
-        let face = |v: Vec<Pos2>, c| p.add(Shape::convex_polygon(v, c, Stroke::NONE));
-        face(vec![self.at(b.x, y, lo), self.at(x, y, lo), self.at(x, y, hi), self.at(b.x, y, hi)], c[1]);
-        face(vec![self.at(x, b.y, lo), self.at(x, y, lo), self.at(x, y, hi), self.at(x, b.y, hi)], c[2]);
-        face(vec![self.at(b.x, b.y, hi), self.at(x, b.y, hi), self.at(x, y, hi), self.at(b.x, y, hi)], c[0]);
-    }
-
-    /// Windows on the left and right side, from the top floor down (the lower
-    /// floors are often hidden by other buildings).
-    fn windows(&self, p: &egui::Painter, b: Boxy, h: f32, lit: &[f32]) {
-        let (cols, rows, each) = grid(lit.len(), self.u, h);
-        let step = 1.0 / cols as f32;
-        let floor = self.u * step * 1.1;
-        let (x1, y1) = (b.x + b.w, b.y + b.d);
-        let mut mesh = egui::Mesh::default();
-        for (i, group) in lit.chunks(each).enumerate().take(2 * cols * rows) {
-            let l = group.iter().copied().fold(0.0, f32::max);
-            let (row, col) = (i / (2 * cols), i % (2 * cols));
-            let right = col >= cols;
-            let a = (col % cols) as f32 * step + step * 0.2;
-            let (a, z) = ((a, a + step * 0.6), h - 2.0 - row as f32 * floor);
-            let (hi, lo) = (z - floor * 0.15, z - floor * 0.8);
-            let at = |k: f32, z: f32| if right { self.at(x1, y1 - k, z) } else { self.at(b.x + k, y1, z) };
-            let c = UNLIT.lerp_to_gamma(LIT, l);
-            let c = if right { c.lerp_to_gamma(Color32::BLACK, 0.15) } else { c };
-            let n = mesh.vertices.len() as u32;
-            for q in [at(a.0, lo), at(a.1, lo), at(a.1, hi), at(a.0, hi)] {
-                mesh.colored_vertex(q, c);
-            }
-            mesh.add_triangle(n, n + 1, n + 2);
-            mesh.add_triangle(n, n + 2, n + 3);
-        }
-        p.add(mesh);
-    }
-
-    fn outline(&self, b: Boxy, h: f32) -> Vec<Pos2> {
-        let (x, y) = (b.x + b.w, b.y + b.d);
-        vec![self.at(b.x, y, 0.0), self.at(x, y, 0.0), self.at(x, b.y, 0.0), self.at(x, b.y, h), self.at(b.x, b.y, h), self.at(b.x, y, h)]
-    }
-}
-
-/// Whether `q` is inside a convex polygon.
-fn inside(poly: &[Pos2], q: Pos2) -> bool {
-    let side = |i: usize| {
-        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-        (b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x)
-    };
-    let n = poly.len();
-    (0..n).all(|i| side(i) >= 0.0) || (0..n).all(|i| side(i) <= 0.0)
-}
-
 /// Long warehouse names would run off the left edge.
 fn cut(name: &str) -> String {
     if name.chars().count() <= 20 {
@@ -466,6 +641,19 @@ fn traffic(read: u64, write: u64) -> String {
         (0, w) => format!("writing {}", rate(w)),
         (r, w) => format!("reading {}, writing {}", rate(r), rate(w)),
     }
+}
+
+/// A label on a dark pill.
+fn tag(p: &egui::Painter, at: Pos2, text: &str, size: f32, ink: Color32, used: &mut Vec<Rect>) -> Option<Rect> {
+    let gal = p.layout_no_wrap(text.to_string(), FontId::proportional(size), ink);
+    let r = Align2::CENTER_BOTTOM.anchor_size(at, gal.size()).expand2(Vec2::new(6.0, 2.0));
+    if used.iter().any(|o| o.intersects(r)) || !p.clip_rect().contains_rect(r) {
+        return None;
+    }
+    p.rect_filled(r, CornerRadius::same(7), Color32::from_rgba_unmultiplied(12, 14, 24, 170));
+    p.galley(r.min + Vec2::new(6.0, 2.0), gal, ink);
+    used.push(r);
+    Some(r)
 }
 
 impl Gui {
@@ -525,7 +713,7 @@ impl Gui {
             ui.heading(RichText::new(title).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let cur = self.city.app.clone().unwrap_or_else(|| "Whole Mac".into());
-                egui::ComboBox::from_id_salt("city-app").width(210.0).selected_text(cur).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("city-app").width(190.0).selected_text(cur).show_ui(ui, |ui| {
                     if ui.selectable_label(self.city.app.is_none(), "Whole Mac").clicked() {
                         open = Some(None);
                     }
@@ -535,6 +723,12 @@ impl Gui {
                         }
                     }
                 });
+                if self.city.inside.is_none() {
+                    let name = ["Light: as outside", "Light: day", "Light: evening", "Light: night"][self.city.sky as usize % 4];
+                    if ui.button(name).on_hover_text("The town has the time of day that you have. Click to choose another light.").clicked() {
+                        self.city.sky = (self.city.sky + 1) % 4;
+                    }
+                }
                 if self.city.app.is_none() && ui.button("↓ The machine").on_hover_text("Go down to the chip: its workers, its desk and the traffic between them").clicked() {
                     self.city.machine = Some(machine::View::default());
                 }
@@ -552,29 +746,13 @@ impl Gui {
         }
         self.city_collect(&ctx, live);
 
-        let c = &mut self.city;
         // New monitor sample: new targets.
-        if c.seen != Some(self.last) {
-            c.seen = Some(self.last);
-            let sh = c.shared.lock().unwrap();
-            let snap = &self.mon.snap;
-            let dark = |pids: &[u32], mem: u64| pids.iter().filter_map(|p| sh.dark.get(p)).sum::<u64>().min(mem);
-            let loads: Vec<Load> = match &c.app {
-                None => snap
-                    .apps
-                    .iter()
-                    .map(|a| Load { key: a.name.clone(), name: a.name.clone(), pid: None, pids: a.pids.clone(), mem: a.mem, dark: dark(&a.pids, a.mem), cpu: a.cpu, read: a.read, write: a.write })
-                    .collect(),
-                Some(app) => snap
-                    .procs
-                    .iter()
-                    .filter(|p| &p.app == app)
-                    .map(|p| Load { key: p.pid.to_string(), name: Some(short_name(&p.name, app)).filter(|n| n != "Helper").or_else(|| sh.roles.get(&p.pid).cloned()).unwrap_or_else(|| "Helper".into()), pid: Some(p.pid), pids: vec![p.pid], mem: p.mem, dark: dark(&[p.pid], p.mem), cpu: p.cpu, read: p.read, write: p.write })
-                    .collect(),
-            };
-            drop(sh);
-            c.update(loads);
+        if self.city.seen != Some(self.last) {
+            self.city.seen = Some(self.last);
+            let loads = self.city_loads();
+            self.city.update(loads);
         }
+        let c = &mut self.city;
         let stores: Option<Vec<Store>> = match &c.app {
             None => (!slow.spots.is_empty()).then(|| {
                 slow.spots.iter().take(4).map(|s| Store { name: s.label.clone(), paths: vec![sys::expand(&s.path)], bytes: Some(s.bytes) }).collect()
@@ -582,134 +760,170 @@ impl Gui {
             Some(app) => c.shared.lock().unwrap().stores.as_ref().filter(|s| &s.0 == app).map(|s| s.1.clone()),
         };
 
-        let sum = |f: fn(&Load) -> u64| c.towers.iter().map(|t| f(&t.load)).sum::<u64>();
+        let loads = || c.towers.iter().map(|t| &t.load).chain(c.cottages.iter().flatten().map(|h| &h.load));
+        let sum = |f: fn(&Load) -> u64| loads().map(f).sum::<u64>();
         let (mem, dark, read, write) = (sum(|l| l.mem) + c.hidden.1, sum(|l| l.dark), sum(|l| l.read), sum(|l| l.write));
         let unit = truck_size(read + write);
+        let parcel = net::balloon_size(c.flow as u64);
         let now = Instant::now();
-        let dt = c.frame.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.2));
+        let dt = c.frame.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
         c.frame = Some(now);
         let mut lights = false;
+        let mut signs = signs::Signs::default();
+        let mut moving = false;
         if live {
             c.live.keep(&ctx);
             let state = Arc::clone(&c.live.state);
             let s = state.lock().unwrap();
             lights = c.fade(dt, |p| s.level(p));
+            drop(s);
+            let news = c.moves.take(&ctx);
+            c.walk(news, now);
+            let secs = c.net.take(&ctx);
+            c.send(secs, parcel as f32);
+            signs = c.signs.keep(&ctx);
+            moving = c.animate(dt, unit as f32);
         }
-        if live && c.animate(dt, unit as f32) {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        } else if lights {
+        if c.look_up(&self.mon.snap.procs) || moving || c.dive.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if lights || !c.waiting.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
-        let awake = |t: &Tower| {
-            let s = c.live.state.lock().unwrap();
-            t.load.pids.iter().filter(|p| s.level(**p) > 0).count()
-        };
 
-        let what = if c.app.is_some() { "processes" } else { "apps" };
-        let small = if c.hidden.0 > 0 { format!(" · {} smaller ones not drawn ({})", c.hidden.0, size(c.hidden.1)) } else { String::new() };
-        ui.label(format!(
-            "{} in {} {what}, {} of it compressed or swapped · {}{small}",
-            size(mem),
-            c.towers.iter().filter(|t| !t.gone).count() + c.hidden.0,
-            size(dark),
-            traffic(read, write)
-        ));
-        let (all_awake, all) = c.live.state.lock().unwrap().awake();
-        let (here_awake, here) = c.towers.iter().fold((0, 0), |s, t| (s.0 + awake(t), s.1 + t.load.pids.len()));
-        ui.label(RichText::new(if all == 0 {
-            "Looking who is awake…".into()
-        } else if c.app.is_some() {
-            format!("{here_awake} of {here} processes awake right now")
-        } else {
-            format!("{all_awake} of {all} processes awake right now, {} of them not drawn: macOS itself and small apps", all_awake.saturating_sub(here_awake))
-        }).color(LIT));
-        ui.horizontal_wrapped(|ui| {
-            swatch(ui, LIT, if c.app.is_some() { "lit = working right now, brighter = more CPU" } else { "window = one process, lit = working right now" });
-            swatch(ui, RAM[1], "in RAM");
-            swatch(ui, DARK[0], "packed away: compressed or swapped");
-            swatch(ui, STORE[1], "files on disk (own height scale)");
-            swatch(ui, TRUCK[1], format!("truck = {} of disk traffic", size(unit)));
-        });
-
-        // Scale the whole city to the space that is left.
+        // ---- the picture
         let room = Vec2::new(ui.available_width(), (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(320.0));
-        let (rect, resp) = ui.allocate_exact_size(room, egui::Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(room, egui::Sense::click_and_drag());
         let p = ui.painter_at(rect);
-        let rows = (c.towers.iter().map(|t| t.slot / COLS + 1).max().unwrap_or(1)).max(3) as f32;
-        let (wx, road) = (COLS as f32 * PITCH, rows * PITCH + 0.3);
-        let shop = road + 1.6;
-        let wy = shop + 2.4;
-        const RISE: f32 = 5.0;
-        let u = (room.x / (wx + wy + 0.5)).min(room.y / ((wx + wy) / 2.0 + RISE + BASE + 1.0));
-        let iso = Iso { u, o: pos2(rect.center().x + (wy - wx) / 2.0 * u, rect.top() + (RISE + BASE + 0.9) * u) };
-        let g = |x: f32, y: f32, w: f32, d: f32| Boxy { x, y, w, d };
-        iso.ground(&p, g(-0.3, -0.3, wx + 0.35, road), GROUND);
-        iso.ground(&p, g(-0.3, road, wx + 0.35, 1.1), ROAD);
-        iso.ground(&p, g(-0.3, shop - 0.2, wx + 0.35, 2.6), GROUND);
-
-        let mouse = resp.hover_pos();
-        let mut order: Vec<&Tower> = c.towers.iter().collect();
-        order.sort_by_key(|t| (t.slot / COLS + t.slot % COLS, t.slot));
-        let height = |t: &Tower| (t.shown / c.top * RISE * u + t.grown * BASE * u).max(1.5);
-        let place = |t: &Tower| {
-            let (x, y) = lot(t.slot);
-            g(x, y, 1.0, 1.0)
+        if c.dive.is_none() {
+            c.town.camera.steer(ui, &resp);
+            if resp.dragged() || resp.hovered() && ui.input(|i| i.smooth_scroll_delta().y != 0.0 || i.zoom_delta() != 1.0) {
+                ctx.request_repaint();
+            }
+        }
+        let shown = &c.towers;
+        let blocks: Vec<Block> = shown.iter().map(|t| c.block(t, &signs)).collect();
+        let homes: Vec<Option<Home>> = c.cottages.iter().map(|h| h.as_ref().map(|h| Home { lit: h.lit, seed: town::seed(&h.load.key) })).collect();
+        let most = stores.iter().flatten().filter_map(|s| s.bytes).max().unwrap_or(1).max(1) as f32;
+        let depots: Vec<Depot> = stores.iter().flatten().take(4).map(|s| Depot { share: s.bytes.map(|b| b as f32 / most) }).collect();
+        let hot = resp.hover_pos().filter(|_| !resp.dragged()).and_then(|m| c.town.pick(rect, m, &blocks, &homes, &depots));
+        let hour = match c.sky % 4 {
+            0 => crate::past::hour(),
+            1 => 12.0,
+            2 => 18.2,
+            _ => 23.0,
         };
-        let hit = mouse.and_then(|m| order.iter().rev().find(|t| inside(&iso.outline(place(t), height(t)), m)).map(|t| t.load.key.clone()));
-        for t in &order {
-            let (b, h) = (place(t), height(t));
-            let off = h * (t.load.dark as f32 / t.load.mem.max(1) as f32).min(1.0);
-            if off > 0.5 {
-                iso.solid(&p, b, 0.0, off, DARK);
-            }
-            if h - off > 0.5 || off <= 0.5 {
-                iso.solid(&p, b, off, h, RAM);
-            }
-            let mut z = u * 0.32;
-            while z < h - 1.0 {
-                p.add(Shape::line(vec![iso.at(b.x, b.y + 1.0, z), iso.at(b.x + 1.0, b.y + 1.0, z), iso.at(b.x + 1.0, b.y, z)], Stroke::new(0.7, Color32::from_white_alpha(45))));
-                z += u * 0.32;
-            }
-            if t.grown > 0.5 && !t.windows.is_empty() {
-                // A process's own building lights up as a whole floor.
-                let lit: Vec<f32> = if t.load.pid.is_some() { vec![t.windows[0].lit; 6] } else { t.windows.iter().map(|w| w.lit).collect() };
-                iso.windows(&p, b, h, &lit);
-            }
-            if hit.as_ref() == Some(&t.load.key) {
-                p.add(Shape::closed_line(iso.outline(b, h), Stroke::new(1.5, Color32::WHITE)));
-            }
-        }
-        // Names of the tallest buildings, where they do not cover each other.
-        let mut tall = order.clone();
-        tall.sort_by(|a, b| b.shown.total_cmp(&a.shown));
+        let mut look = town::sky(hour);
+        look.warm(signs.heat);
+        let mut scene = c.town.scene(look, &blocks, &homes, &depots, hot);
+        scene.icons = std::mem::take(&mut c.pictures);
+        stage::show(&p, rect, scene);
+
+        // ---- words on top of it
+        let camera = c.town.camera;
+        let see = |at: stage::V3| camera.project(rect, at).map(|q| q.0);
         let mut used: Vec<Rect> = Vec::new();
-        let font = FontId::proportional(12.0);
-        for t in tall.iter().take(16).filter(|t| !t.gone && t.shown > c.top * 0.03) {
-            let b = place(t);
-            let q = iso.at(b.x + 0.5, b.y + 0.5, height(t)) - Vec2::new(0.0, u * 0.45 + 2.0);
-            let gal = p.layout_no_wrap(t.load.name.clone(), font.clone(), TEXT);
-            let r = Align2::CENTER_BOTTOM.anchor_size(q, gal.size()).expand(2.0);
-            if used.iter().any(|o| o.intersects(r)) || !rect.contains_rect(r) {
-                continue;
+        let white = Color32::from_rgb(240, 243, 250);
+        if c.dive.is_none() {
+            let head = |b: &Block| {
+                let at = c.town.plan.lot(b.slot);
+                [at[0], b.size().1 + if b.size().1 > 2.0 { 0.9 } else { 0.25 }, at[1]]
+            };
+            let mut tall: Vec<(usize, &Block)> = blocks.iter().enumerate().filter(|(i, _)| !c.towers[*i].gone).collect();
+            tall.sort_by(|a, b| b.1.share.total_cmp(&a.1.share));
+            tall.sort_by_key(|(i, b)| (hot != Some(Pick::Tower(*i)), !b.hall));
+            for (_, b) in tall.iter().take(if c.app.is_some() { 14 } else { 16 }) {
+                if let Some(q) = see(head(b)) {
+                    tag(&p, q, b.name, 12.0, white, &mut used);
+                }
             }
-            p.rect_filled(r, CornerRadius::same(3), Color32::from_black_alpha(150));
-            p.galley(r.min + Vec2::splat(2.0), gal, TEXT);
-            used.push(r);
+            for (i, s) in stores.iter().flatten().take(4).enumerate() {
+                let at = c.town.plan.depot(i);
+                if let Some(q) = see([at[0], town::depot_height(&depots[i]) + 0.35, at[1]]) {
+                    tag(&p, q, &format!("{}  {}", cut(&s.name), s.bytes.map_or("locked".into(), size)), 11.5, Color32::from_rgb(150, 230, 205), &mut used);
+                }
+            }
+            for m in c.town.movers.iter().filter(|m| matches!(m.who, town::Who::Walker(_))) {
+                let text = if m.many > 1 { format!("+{}", m.many) } else { m.label.clone() };
+                if let Some(q) = see(c.town.place(m)).filter(|_| !text.is_empty()) {
+                    tag(&p, q, &cut(&text), 11.0, if m.who == town::Who::Walker(true) { Color32::from_rgb(150, 255, 170) } else { Color32::from_rgb(255, 170, 150) }, &mut used);
+                }
+            }
+        }
+        match &stores {
+            None => drop(tag(&p, rect.center_bottom() - Vec2::new(0.0, 72.0), "Measuring the warehouses (files on disk)…", 12.0, MUTED, &mut used)),
+            Some(v) if v.is_empty() => drop(tag(&p, rect.center_bottom() - Vec2::new(0.0, 72.0), "No files found for it", 12.0, MUTED, &mut used)),
+            _ => {}
+        }
+        if c.towers.is_empty() {
+            tag(&p, rect.center(), "Not running", 18.0, white, &mut used);
         }
 
-        let dock = 2.95;
-        for t in &c.trucks {
-            let k = t.at * 1.35;
-            let lane = road + if t.out { 0.25 } else { 0.65 };
-            let (x, y) = if k < 1.0 { (t.from + (dock - t.from) * k, lane) } else { (dock, lane + (k - 1.0) * 4.0) };
-            iso.solid(&p, g(x, y, 0.34, 0.22), 0.0, u * 0.2, TRUCK);
+        let (all_awake, all) = c.live.state.lock().unwrap().awake();
+        let awake = |l: &Load| {
+            let s = c.live.state.lock().unwrap();
+            l.pids.iter().filter(|p| s.level(**p) > 0).count()
+        };
+        let here: Vec<&Load> = c.towers.iter().map(|t| &t.load).chain(c.cottages.iter().flatten().map(|h| &h.load)).collect();
+        let (here_awake, here_all) = here.iter().fold((0, 0), |s, l| (s.0 + awake(l), s.1 + l.pids.len()));
+        // The big line: what is going on.
+        let (line, came, went) = c.ticker.show(now);
+        let line = line.map(str::to_string);
+        let mut lines: Vec<(String, f32, Color32)> = vec![
+            (
+                if all == 0 {
+                    "Looking who is awake…".into()
+                } else if c.app.is_some() {
+                    format!("{here_awake} of {here_all} processes awake right now")
+                } else {
+                    format!("{all_awake} of {all} processes awake right now")
+                },
+                17.0,
+                LIT,
+            ),
+            (format!("{} of memory, {} of it packed away · {}{}", size(mem), size(dark), traffic(read, write), if c.flow >= 1.0 { format!(" · network {}", rate(c.flow as u64)) } else { String::new() }), 12.5, white),
+            (format!("last 10 s: {came} programs started, {went} quit"), 12.5, white),
+        ];
+        if c.hidden.0 > 0 {
+            lines.push((format!("{} more without a house ({})", c.hidden.0, size(c.hidden.1)), 12.5, MUTED));
+        }
+        let mut y = rect.top() + 12.0;
+        for (t, s, ink) in lines {
+            let gal = p.layout_no_wrap(t, FontId::proportional(s), ink);
+            let r = Rect::from_min_size(pos2(rect.left() + 14.0, y), gal.size());
+            p.rect_filled(r.expand2(Vec2::new(7.0, 1.5)), CornerRadius::same(6), Color32::from_rgba_unmultiplied(12, 14, 24, 130));
+            y = r.bottom() + 4.0;
+            p.galley(r.min, gal, ink);
+        }
+        if let Some(t) = line {
+            tag(&p, rect.center_bottom() - Vec2::new(0.0, 38.0), &t, 17.0, white, &mut Vec::new());
+        }
+        // Key of the picture, along the bottom.
+        let keys = [
+            (LIT, "lit = working now".to_string()),
+            (DARK, "shutters = packed-away memory".into()),
+            (OUT, "leaves the app".into()),
+            (INN, "comes to it".into()),
+            (white, format!("truck = {} of files", size(unit))),
+            (white, format!("balloon = {} of network", size(parcel))),
+            (Color32::from_rgb(150, 200, 255), "beam = draws with the GPU".into()),
+        ];
+        let gals: Vec<_> = keys.iter().map(|(c, t)| (*c, p.layout_no_wrap(t.clone(), FontId::proportional(11.5), white))).collect();
+        let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 26.0), rect.max);
+        p.rect_filled(bar, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(12, 14, 24, 150));
+        let mut x = bar.left() + 12.0;
+        for (ink, g) in gals {
+            if x + g.size().x + 20.0 > bar.right() {
+                break;
+            }
+            p.circle_filled(pos2(x + 4.0, bar.center().y), 4.0, ink);
+            let w = g.size().x;
+            p.galley(pos2(x + 13.0, bar.center().y - g.size().y / 2.0), g, white);
+            x += w + 30.0;
         }
 
-        let mut browse = None;
-        let mut tip = hit.as_ref().and_then(|k| c.towers.iter().find(|t| &t.load.key == k)).map(|t| {
-            let l = &t.load;
+        let about = |l: &Load| {
             let mut s = format!("{}{}\n{}, {} compressed or swapped\n{:.0}% CPU", l.name, l.pid.map_or(String::new(), |p| format!(" ({p})")), size(l.mem), size(l.dark), l.cpu);
-            let n = awake(t);
+            let n = awake(l);
             s += &match (l.pid, n) {
                 (Some(_), 0) => "\nAsleep".to_string(),
                 (Some(_), _) => "\nAwake: working right now".to_string(),
@@ -718,52 +932,62 @@ impl Gui {
             if l.read + l.write > 0 {
                 s += &format!("\n{}", traffic(l.read, l.write));
             }
+            if l.key == HALL {
+                s += "\nThe town hall: the many small programs that are macOS itself";
+            }
             s + if l.pid.is_some() { "\nClick to look inside" } else { "\nClick to open its city" }
-        });
-        match &stores {
-            None => {
-                p.text(iso.at(wx / 2.0, shop + 1.0, 0.0), Align2::CENTER_CENTER, "Measuring its files on disk…", font.clone(), MUTED);
+        };
+        let mut browse = None;
+        let mut tip = None;
+        let mut go = None;
+        match hot {
+            Some(Pick::Tower(i)) => {
+                let t = &c.towers[i];
+                tip = Some(about(&t.load));
+                go = Some((c.town.plan.lot(t.slot), blocks[i].size().1, &t.load));
             }
-            Some(v) if v.is_empty() => {
-                p.text(iso.at(wx / 2.0, shop + 1.0, 0.0), Align2::CENTER_CENTER, "No files found for it", font.clone(), MUTED);
+            Some(Pick::Home(i)) => {
+                if let Some(h) = &c.cottages[i] {
+                    tip = Some(about(&h.load));
+                    go = Some((c.town.plan.home(i), 0.3, &h.load));
+                }
             }
-            Some(v) => {
-                let max = v.iter().filter_map(|s| s.bytes).max().unwrap_or(1).max(1) as f32;
-                for (i, s) in v.iter().take(4).enumerate() {
-                    let b = g(i as f32 * 3.2, shop, 2.4, 2.0);
-                    let h = s.bytes.map_or(0.25, |x| (x as f32 / max * 2.0).max(0.08)) * u;
-                    iso.solid(&p, b, 0.0, h, if s.bytes.is_some() { STORE } else { LOCKED });
-                    let mid = iso.at(b.x + 1.2, b.y + 1.0, h);
-                    let ink = if s.bytes.is_some() { Color32::from_rgb(4, 44, 38) } else { TEXT };
-                    p.text(mid, Align2::CENTER_CENTER, s.bytes.map_or("locked".into(), size), FontId::proportional(13.0), ink);
-                    p.text(iso.at(b.x + 1.0, b.y + 2.0, 0.0) + Vec2::new(-2.0, 4.0), Align2::RIGHT_TOP, cut(&s.name), font.clone(), MUTED);
-                    if mouse.is_some_and(|m| inside(&iso.outline(b, h), m)) {
-                        p.add(Shape::closed_line(iso.outline(b, h), Stroke::new(1.5, Color32::WHITE)));
-                        let list: Vec<String> = s.paths.iter().map(|p| sys::short(p)).collect();
-                        tip = Some(format!("{}\n{}\n{}", s.name, list.join("\n"), if s.bytes.is_some() { "Click to browse it" } else { "macOS keeps this private, so its size is unknown" }));
-                        if resp.clicked() && s.bytes.is_some() {
-                            browse = s.paths.first().map(|p| if p.is_dir() { p.clone() } else { p.parent().unwrap_or(Path::new("/")).to_path_buf() });
-                        }
+            Some(Pick::Depot(i)) => {
+                if let Some(s) = stores.as_ref().and_then(|v| v.get(i)) {
+                    let list: Vec<String> = s.paths.iter().map(|p| sys::short(p)).collect();
+                    tip = Some(format!("{}\n{}\n{}", s.name, list.join("\n"), if s.bytes.is_some() { "Click to browse it" } else { "macOS keeps this private, so its size is unknown" }));
+                    if resp.clicked() && s.bytes.is_some() {
+                        browse = s.paths.first().map(|p| if p.is_dir() { p.clone() } else { p.parent().unwrap_or(Path::new("/")).to_path_buf() });
                     }
                 }
             }
+            None => {}
         }
-        if c.towers.is_empty() {
-            p.text(rect.center(), Align2::CENTER_CENTER, "Not running", FontId::proportional(18.0), MUTED);
+        if resp.clicked() && c.dive.is_none() {
+            if let Some((at, h, l)) = go {
+                // Fly to it, then go in.
+                let dest = l.pid.map_or(Dest::App(l.key.clone()), |p| Dest::Process(p, l.name.clone()));
+                let e = c.town.camera.now;
+                c.town.camera.goal = stage::Eye { target: [at[0], h * 0.55, at[1]], yaw: e.yaw, pitch: 0.12, dist: 2.2 };
+                c.dive = Some((0.0, dest));
+                ctx.request_repaint();
+            }
         }
-        if resp.clicked() {
-            if let Some(t) = hit.as_ref().and_then(|k| c.towers.iter().find(|t| &t.load.key == k)) {
-                match t.load.pid {
-                    Some(pid) => {
-                        let n = t.load.name.clone();
+        if resp.double_clicked() && hot.is_none() {
+            c.town.camera.goal = c.town.home;
+            ctx.request_repaint();
+        }
+        if let Some((t, dest)) = &mut c.dive {
+            *t += dt;
+            if *t > 0.65 {
+                match dest.clone() {
+                    Dest::App(a) => c.open(Some(a)),
+                    Dest::Process(pid, n) => {
+                        c.dive = None;
+                        c.town.camera.goal = c.town.home;
                         c.enter(pid, n);
                     }
-                    None => {
-                        let n = t.load.name.clone();
-                        c.open(Some(n));
-                    }
                 }
-                ctx.request_repaint();
             }
         }
         if let Some(t) = tip {
@@ -774,6 +998,59 @@ impl Gui {
             self.explore = Some(explore::Explorer::open(d));
             // Not set_view: it locks `slow`, which is held while drawing.
             self.view = View::Disk;
+        }
+    }
+
+    /// What every building stands for, from the last sample.
+    fn city_loads(&self) -> Vec<Load> {
+        let c = &self.city;
+        let sh = c.shared.lock().unwrap();
+        let snap = &self.mon.snap;
+        let dark = |pids: &[u32], mem: u64| pids.iter().filter_map(|p| sh.dark.get(p)).sum::<u64>().min(mem);
+        // Small parts of macOS share the town hall.
+        let mut sys: HashMap<&str, bool> = HashMap::new();
+        for p in &snap.procs {
+            *sys.entry(p.app.as_str()).or_insert(true) &= is_system(&p.exe);
+        }
+        let hall = |app: &str, mem: u64| mem < SMALL && sys.get(app).copied().unwrap_or(false);
+        let small: HashMap<&str, u64> = snap.apps.iter().map(|a| (a.name.as_str(), a.mem)).collect();
+        match &c.app {
+            None => {
+                let mut v = Vec::new();
+                let mut own = Load { key: HALL.into(), name: HALL.into(), ..Load::default() };
+                for a in &snap.apps {
+                    let l = Load { key: a.name.clone(), name: a.name.clone(), pid: None, pids: a.pids.clone(), mem: a.mem, dark: dark(&a.pids, a.mem), cpu: a.cpu, read: a.read, write: a.write };
+                    if hall(&a.name, a.mem) {
+                        own.pids.extend(l.pids);
+                        own.mem += l.mem;
+                        own.dark += l.dark;
+                        own.cpu += l.cpu;
+                        own.read += l.read;
+                        own.write += l.write;
+                    } else {
+                        v.push(l);
+                    }
+                }
+                if !own.pids.is_empty() {
+                    v.push(own);
+                }
+                v
+            }
+            Some(app) => {
+                let whole = app == HALL;
+                let mut v: Vec<Load> = snap
+                    .procs
+                    .iter()
+                    .filter(|p| if whole { hall(&p.app, small.get(p.app.as_str()).copied().unwrap_or(0)) } else { &p.app == app })
+                    .map(|p| {
+                        let name = if whole { p.name.clone() } else { Some(short_name(&p.name, app)).filter(|n| n != "Helper").or_else(|| sh.roles.get(&p.pid).cloned()).unwrap_or_else(|| "Helper".into()) };
+                        Load { key: p.pid.to_string(), name, pid: Some(p.pid), pids: vec![p.pid], mem: p.mem, dark: dark(&[p.pid], p.mem), cpu: p.cpu, read: p.read, write: p.write }
+                    })
+                    .collect();
+                // The town hall has hundreds: the biggest ones get a building.
+                v.sort_by(|a, b| b.mem.cmp(&a.mem));
+                v
+            }
         }
     }
 
@@ -824,7 +1101,7 @@ mod tests {
     fn small_apps_have_no_building() {
         let mut c = City::default();
         c.update(vec![load("a", 100), load("b", 21), load("c", 19)]);
-        assert_eq!((c.towers.len(), c.hidden), (2, (1, 19 << 20)));
+        assert_eq!((c.towers.len(), c.cottages.len(), c.hidden), (2, 1, (0, 0)));
         c.update(vec![load("a", 100), load("b", 18), load("c", 19)]);
         assert!(c.towers.iter().all(|t| !t.gone), "b stays a while");
         c.update(vec![load("a", 100), load("b", 14), load("c", 19)]);
@@ -833,7 +1110,8 @@ mod tests {
 
     #[test]
     fn buildings_keep_their_lots() {
-        let mut c = City { app: Some("x".into()), ..City::default() };
+        let mut c = City::default();
+        c.open(Some("x".into()));
         c.update(vec![load("a", 100), load("b", 300), load("c", 200)]);
         let slot = |c: &City, k: &str| c.towers.iter().find(|t| t.load.key == k).map(|t| t.slot);
         // Biggest first when the city opens, already standing.
@@ -873,18 +1151,6 @@ mod tests {
     }
 
     #[test]
-    fn every_process_gets_a_window() {
-        for n in [1, 7, 40, 150, 900] {
-            for (u, h) in [(18.0, 10.0), (36.0, 20.0), (36.0, 180.0)] {
-                let (cols, rows, each) = grid(n, u, h);
-                assert!(2 * cols * rows * each >= n, "{n} in {u} x {h}");
-                assert!(u / cols as f32 >= 4.0, "windows can be seen");
-            }
-        }
-        assert_eq!(grid(24, 36.0, 60.0).2, 1);
-    }
-
-    #[test]
     fn trucks_carry_the_traffic() {
         let mut c = City::default();
         c.update(vec![Load { write: 1000, read: 500, ..load("a", 100) }]);
@@ -892,9 +1158,9 @@ mod tests {
             c.animate(0.1, 100.0);
         }
         // One second: 1000 bytes out and 500 in, 100 a truck (give or take rounding).
-        let out = c.trucks.iter().filter(|t| t.out).count();
-        assert!((9..=10).contains(&out), "{out}");
-        assert!((4..=5).contains(&(c.trucks.len() - out)), "{}", c.trucks.len() - out);
+        let count = |out| c.town.movers.iter().filter(|m| m.who == town::Who::Truck(out)).count();
+        assert!((9..=10).contains(&count(true)), "{}", count(true));
+        assert!((4..=5).contains(&count(false)), "{}", count(false));
         assert_eq!(truck_size(117 << 10), 50 << 10);
         assert_eq!(truck_size(100 << 20), 50 << 20);
     }
@@ -911,10 +1177,69 @@ mod tests {
         assert_eq!(short_name("chrome_crashpad_handler", "Google Chrome"), "chrome_crashpad_handler");
     }
 
+    fn mv(kind: Kind, who: (&str, &str), by: (&str, &str), ms: Option<u64>) -> Move {
+        let w = |(name, app): (&str, &str), pid| moves::Who { pid, name: name.into(), app: app.into() };
+        Move { kind, who: w(who, 77), by: w(by, 1), lived: ms.map(Duration::from_millis) }
+    }
+
     #[test]
-    fn points_in_buildings() {
-        let iso = Iso { u: 20.0, o: pos2(100.0, 100.0) };
-        let o = iso.outline(Boxy { x: 0.0, y: 0.0, w: 1.0, d: 1.0 }, 50.0);
-        assert!(inside(&o, pos2(100.0, 90.0)) && !inside(&o, pos2(130.0, 90.0)) && !inside(&o, pos2(100.0, 30.0)));
+    fn moves_are_told_in_plain_words() {
+        let t = |m: Move| say(&m, false).1;
+        assert_eq!(t(mv(Kind::In, ("X Helper", "X"), ("X", "X"), None)), "X started a helper");
+        assert_eq!(t(mv(Kind::In, ("Mail", "Mail"), ("launchd", "launchd"), None)), "macOS started Mail");
+        assert_eq!(t(mv(Kind::Visit, ("ps", "ps"), ("bash", "bash"), Some(5))), "bash ran ps, done in 5 ms");
+        assert_eq!(t(mv(Kind::Out, ("Mail", "Mail"), ("launchd", "launchd"), Some(180_000))), "Mail quit after 3m");
+        assert_eq!(t(mv(Kind::Out, ("", ""), ("", ""), None)), "A program quit");
+        assert_eq!(say(&mv(Kind::Out, ("X", "X"), ("", ""), None), true).1, "A helper of X finished");
+    }
+
+    #[test]
+    fn the_ticker_holds_a_line_and_counts_everything() {
+        let (mut k, t) = (Ticker::default(), Instant::now());
+        k.hear(&mv(Kind::Visit, ("ps", "ps"), ("bash", "bash"), Some(5)), false, t);
+        k.hear(&mv(Kind::In, ("Mail", "Mail"), ("launchd", "launchd"), None), false, t);
+        for _ in 0..30 {
+            k.hear(&mv(Kind::Visit, ("ps", "ps"), ("bash", "bash"), Some(5)), false, t);
+        }
+        assert_eq!(k.show(t), (Some("macOS started Mail"), 32, 31), "the interesting one wins");
+        k.hear(&mv(Kind::Out, ("Mail", "Mail"), ("launchd", "launchd"), None), false, t);
+        assert_eq!(k.show(t + Duration::from_secs(1)).0, Some("macOS started Mail"), "long enough to read");
+        assert_eq!(k.show(t + Duration::from_secs(3)).0, Some("Mail quit"));
+        assert_eq!(k.show(t + Duration::from_secs(12)), (None, 0, 0));
+    }
+
+    #[test]
+    fn people_walk_from_the_parent_to_their_house() {
+        let mut c = City::default();
+        let two = |c: &mut City, kid: bool| {
+            let mut v = vec![Load { pids: vec![1], ..load("a", 100) }];
+            if kid {
+                v.push(Load { pids: vec![77], ..load("b", 50) });
+            }
+            c.update(v);
+        };
+        two(&mut c, false);
+        let t = Instant::now();
+        c.walk(vec![mv(Kind::In, ("b", "b"), ("a", "a"), None)], t);
+        assert!(c.town.movers.is_empty(), "waits for the house");
+        two(&mut c, true);
+        c.walk(Vec::new(), t + Duration::from_millis(500));
+        assert_eq!(c.town.movers.len(), 1);
+        c.walk(vec![mv(Kind::Out, ("b", "b"), ("a", "a"), None), mv(Kind::Visit, ("ps", "ps"), ("a", "a"), Some(3))], t);
+        assert_eq!(c.town.movers.len(), 3);
+        // Neither lives here: only counted.
+        c.walk(vec![mv(Kind::Visit, ("ps", "ps"), ("zz", "zz"), Some(3))].into_iter().map(|mut m| { m.by.pid = 5; m }).collect(), t);
+        assert_eq!(c.town.movers.len(), 3);
+        assert_eq!(c.ticker.show(t).1, 3);
+    }
+
+    #[test]
+    fn balloons_carry_the_network() {
+        let mut c = City::default();
+        c.update(vec![Load { pids: vec![5], ..load("a", 100) }]);
+        c.send(vec![HashMap::from([(5, (150, 80)), (6, (900, 900))])], 100.0);
+        assert_eq!(c.town.balloons.iter().map(|b| b.up).collect::<Vec<_>>(), [false], "80 bytes wait for the rest");
+        c.send(vec![HashMap::from([(5, (0, 30))])], 100.0);
+        assert_eq!(c.town.balloons.iter().filter(|b| b.up).count(), 1);
     }
 }

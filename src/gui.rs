@@ -10,6 +10,8 @@ mod machine;
 mod lens;
 mod memmap;
 mod pointers;
+mod stage;
+mod town;
 mod ask;
 pub use keys::global_key;
 
@@ -158,6 +160,9 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
         opts,
         Box::new(move |cc| {
             theme(&cc.egui_ctx);
+            if let Some(r) = &cc.wgpu_render_state {
+                let _ = stage::TARGET.set(r.target_format);
+            }
             let mut g = Gui {
                 mon,
                 view: View::Overview,

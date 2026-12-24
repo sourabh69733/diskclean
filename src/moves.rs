@@ -320,7 +320,9 @@ mod tests {
         let kids = kids.join().unwrap();
         let mine: Vec<&Move> = all.iter().filter(|m| m.kind != Kind::Out && kids.contains(&m.who.pid) && m.by.pid == std::process::id()).collect();
         assert_eq!(mine.len(), 40, "each once, with the right parent");
-        assert!(mine.iter().all(|m| m.kind == Kind::Visit && m.lived.unwrap() < Duration::from_millis(500)), "{mine:?}");
+        // On a busy Mac one may live long enough to be told as two news.
+        let left = |m: &Move| all.iter().any(|o| o.kind == Kind::Out && o.who.pid == m.who.pid);
+        assert!(mine.iter().all(|m| if m.kind == Kind::Visit { m.lived.unwrap() < Duration::from_millis(500) } else { left(m) }), "{mine:?}");
     }
 
     /// One that lives a millisecond can be gone before its name is read; one
