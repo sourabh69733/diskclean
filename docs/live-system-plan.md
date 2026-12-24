@@ -4,19 +4,28 @@ Status: research and plan only. Nothing here is built yet.
 
 ## The answer
 
-**Turn the City view into a living town, using only data macOS gives without a password.**
+**Three parts that answer three questions, using only data macOS gives without a password.**
 
-- **Picture:** each app is a house and each process is a window in it. The window
-  lights up when that process did work in the last half second. New processes walk
-  out of the house that started them. Trucks are disk traffic, balloons are network,
-  and the sky shows heat.
-- **Data:** direct kernel calls (`libproc`, `kqueue`) plus `ps` and `nettop`. All
-  530 to 560 processes of the user can be read in about 1 ms, so twice a second is
-  almost free. System processes give less: name, parent, CPU, memory, network.
+| Part | Question | What you see |
+|---|---|---|
+| **The town** | Who is busy? | Each app is a house, each process a window that lights up when it works |
+| **The machine**, under the town | What is the computer doing? | The real parts of the chip, with traffic between cores, memory, GPU, SSD and screen |
+| **Journeys** | How does it work? | One thing followed from start to end, such as "I pressed a key" |
+
+The town alone would be a pretty Activity Monitor. The machine and the journeys are what
+show how a computer works.
+
+- **Town data:** direct kernel calls (`libproc`, `kqueue`) plus `ps` and `nettop`. All
+  530 to 610 processes of the user are read in 1 to 2.3 ms. System processes give less:
+  name, parent, CPU, memory, network.
+- **Machine data:** the chip's own counters, readable without a password. They showed
+  79 GB/s of memory traffic while a test program was copying at that rate.
 - **Drawing:** egui is enough. 750 figures at 30 frames a second cost 6 to 14% of one
   core when drawn as one mesh. An empty window at that speed already costs 3 to 8%.
-- **First step:** lit windows on today's City buildings (step 1 below).
-- **Rule that keeps it honest:** nothing moves unless a real counter moved.
+- **Order:** lit windows on today's City buildings, then one journey, then the machine.
+  A child tries it right after the first journey, not at the end.
+- **Rule that keeps it honest:** nothing moves unless a real counter moved. In a journey,
+  every step says whether it was measured or is only explained.
 
 What it can never show with macOS protection (SIP) on: what is in another app's
 memory, its real pointers, or what its messages say. Who sends Mach or XPC messages
@@ -47,6 +56,11 @@ During the probes 728 to 754 processes were running, 533 to 564 of them the user
 | Network connections, bytes, owner | `netstat -anv` | all users, 35 owners seen [M] | under 10 ms [M] | every 2 s |
 | GPU time per process | IORegistry `AGXDeviceUserClient` | 48 processes [M] | 0.7 ms [M] | 1 a second |
 | P and E core load and speed, GPU load | IOReport (private library) | all 8 cores, GPU [M] | 1.1 to 1.4 ms [M] | 1 a second |
+| Memory traffic in GB/s: whole chip, P cores, E cores, GPU | IOReport `PMP / DCS BW` (private) | real, see "The machine" below [M] | 2.6 to 3.9 ms for this and the next 3 rows [M] | 1 a second |
+| Interrupts by device: SSD, screen, GPU, Wi-Fi, keyboard and trackpad | IOReport interrupt counts (private) | counts only [M]; which name is which device [B] | same | 1 a second |
+| Frames the screen showed | IOReport `DCP / display stats` (private) | 55 to 63 in about a second [M] | same | 1 a second |
+| Bytes through the SSD controller | IOReport `ANS2 / BW Monitor` (private) | whole Mac [M] | same | 1 a second |
+| Instructions and cycles per process | `proc_pid_rusage` v6 | own: all; others: none [M] | part of the read above | 2 a second |
 | Temperature | HID sensors (private calls) | 35 of 39 sensors [M] | 0.6 ms [M] | every 5 s |
 | Heat level macOS acts on | `NSProcessInfo.thermalState` | whole Mac [M] | tiny | every 5 s |
 | Windows: owner, place, size | `CGWindowListCopyWindowInfo` | 13 on screen, 108 in all [M] | 0.04 to 0.4 ms [M] | 2 a second |
@@ -85,6 +99,10 @@ Details that shaped the plan:
   better than starting it again: about 0.15 s per sample [M].
 - **Energy per process is available directly** (`ri_energy_nj`), so the 30 s `top` run
   for energy may not be needed for own processes. It is likely CPU energy only [B].
+- **The machine.** Memory traffic was tested with a program that copied 39.5 GB in a second,
+  so 39.5 read and 39.5 written. The chip counter said 79.3 GB/s in total, 40.8 read and
+  40.5 written; calm, it said 8.5 [M]. The counters for the P and E cores stop at 32 GB/s,
+  so there "32" means "32 or more" [M].
 - **Chip power is mostly hidden.** IOReport's energy group listed 149 channels, but only
   GPU energy was above zero while the CPU was clearly busy [M]. The Neural Engine channel
   also read zero, which may mean idle or hidden. Per process, only Neural Engine memory
@@ -127,7 +145,25 @@ but it sees only programs started by diskclean itself and still needs the entitl
 - Processes inside a virtual machine, such as Docker's. They are not Mac processes;
   `docker stats` gives numbers per container.
 
-## 2. Which picture
+## 2. How deep it goes
+
+| Level | Live and real | Only explained, or not possible |
+|---|---|---|
+| Apps and windows | Nearly everything | Contents of windows |
+| Processes | Full for the user's own, basic for macOS's | Files and disk use of system processes need admin |
+| Kernel | Counts: system calls, messages, page moves, interrupts by device | The order of single events, and which thread runs where, need admin |
+| Chip parts | Core load and speed, memory traffic, GPU, SSD, screen, heat | Single operations. Neural Engine work read zero, reason unknown |
+| Inside a core | Instructions and cycles per process; distance to caches and memory, by our own small test | Cache hits of other apps, single instructions |
+| Transistors and electricity | Nothing | A drawing only, always labeled as one |
+
+Two numbers that make the deep levels real [M]:
+
+- The user's own programs ran about 3.7 billion instructions a second in a 3 second sample.
+- Fetching data took 1.2 ns from the nearest cache, 5 to 6 ns from the next one and about
+  100 ns from main memory. In kid terms: if the pencil on your desk takes 1 second, the
+  one in main memory takes about a minute and a half.
+
+## 3. Which picture
 
 | Idea | True to the data | A kid gets it | 750 processes | Work in egui |
 |---|---|---|---|---|
@@ -153,14 +189,15 @@ What others did:
   [study of animated transitions](https://idl.uw.edu/papers/animated-transitions) found they
   can clearly improve understanding. Neither tested children.
 
-**Recommendation: the town, as an extension of City.** Same place in the menu, same ⌘0.
+**Recommendation: the town, as an extension of City, with the machine below it.** Same place in the menu, same ⌘0.
 The whole-Mac level is redrawn; the app level and the inside view stay and gain motion.
 A separate view would show the same apps twice with two meanings.
 
-From the other ideas, take one piece each: the factory's workbenches for the 8 cores, and
-the flow map's lines, drawn only for the house you point at.
+From the other ideas, take one piece each: the factory becomes the machine under the town,
+and the flow map's lines are drawn only for the house you point at. No example of the
+journeys was found in the tools above.
 
-## 3. How the system maps to the town
+## 4. How the system maps to the town
 
 ```
    sky: clear / hazy / red = heat            sun or battery = power
@@ -169,8 +206,8 @@ the flow map's lines, drawn only for the house you point at.
       \________path________/                 path = real link, on hover
    ===== road: trucks = disk traffic =====
    [warehouse] [warehouse]                   files on disk
-   [ 4 fast benches | 4 calm benches ]       P and E cores
    [ town hall ]                             macOS itself
+   ~~~~~ stairs down: the machine ~~~~~
 ```
 
 | In the Mac | In the town | What moves, and from which number | Words on screen |
@@ -180,7 +217,6 @@ the flow map's lines, drawn only for the house you point at.
 | Compressed or swapped memory | Boarded-up floors | From the compressed size | "Packed away to save room" |
 | Process starts | A figure walks from the parent's house to its own | Kernel fork event | "Chrome started a helper" |
 | Process quits | Its window goes dark and closes | Kernel exit event | "A helper went home" |
-| CPU cores | 8 workbenches, 4 fast and 4 calm | Tool speed is that core's load | "Fast workers" / "Calm workers" |
 | Disk | Trucks to and from the warehouses | One truck is a fixed number of bytes | "Saving" / "Reading" |
 | Network | Balloons leaving and landing | One balloon is a fixed number of bytes | "Sending" / "Getting" |
 | GPU | Paint splashes on the roof | GPU time grew | "Drawing pictures" |
@@ -193,8 +229,49 @@ the flow map's lines, drawn only for the house you point at.
 | Kernel and system processes | Town hall | `ps`, plus the CPU that no process explains | "macOS keeps things running" |
 | Memory pressure | Fields around the town fill up | macOS pressure level | "Getting crowded" |
 
+**The machine, under the town.** A simple floor plan of the chip. Its parts are real; their
+places are drawn for clarity, not copied from the silicon, and the view says so.
+
+```
+   [keyboard, Wi-Fi]                 [screen]
+          | knock                       ^ frames
+   [4 fast workers] [4 calm workers]  [painter = GPU]
+          \\ ______ traffic _______ //
+             [ desk = main memory ]
+                     |
+             [ warehouse = SSD ]
+```
+
+| Part | In the picture | What moves, and from which number | Words on screen |
+|---|---|---|---|
+| P and E cores | 4 fast and 4 calm workers | Tool speed is that core's load | "Fast workers" / "Calm workers" |
+| Caches | Pockets of each group of workers | Nothing live; size and distance from our own test | "Pockets: very close, very small" |
+| Main memory | One big desk | How full it is; carts to each part follow its GB/s | "Everyone fetches from this desk" |
+| GPU | Painter | GPU load and its memory traffic | "Paints the screen" |
+| SSD | Warehouse | Bytes through its controller | "Far away, never forgets" |
+| Interrupt | A knock on the door | Count per device each second | "The keyboard needs help" |
+| Screen | Picture frame | Frames shown | "60 pictures a second" |
+
+Clicking a house in the town marks its share here where macOS gives one (CPU, instructions,
+GPU, disk). Memory traffic has no share per app, and the view says that.
+
+**Journeys.** Short, slowed down, one step at a time. Each step has a badge: *measured now* or
+*explained*. Nothing is recorded: the key journey starts only from a key pressed in
+diskclean's own window, and shows that a key was pressed, never which one.
+
+| Journey | Steps | Measured | Only explained |
+|---|---|---|---|
+| **I pressed a key** | keyboard, knock, macOS, diskclean, painter, screen | when macOS stamped the key, when diskclean got it, when its picture was handed over [B, first thing to check] | the way through the kernel; the moment the screen lights up |
+| **I saved a file** | app, macOS, desk, warehouse | 1 MB: 0.15 to 0.18 ms to hand it to macOS, 3.0 to 3.8 ms until it is safe on the SSD [M] | what the SSD does inside |
+| **I started a program** | parent, macOS, new house, first work, gone | 1.5 to 1.9 ms from start to finish for a tiny one [M] | loading of its code from disk or memory |
+| **How far is the data?** | pockets, desk, warehouse | 1.2 ns, about 100 ns [M]; the SSD's average read, 0.26 ms since boot [M] | why closer is smaller |
+
+All measured steps use diskclean itself or a small test program it starts. For other apps the
+same path is explained, not timed.
+
 **Zoom levels**
 
+0. **Machine:** the stairs down from the town, or one key.
 1. **Whole Mac:** the town. At most 60 houses; the rest stand together as "small ones"
    with their count and total. Labels only on the biggest and the busiest.
 2. **App:** one building per process (today's app city), with threads as lit floors, paths
@@ -216,10 +293,11 @@ up by name on their own, because that would send data out.
 - Two sizes are never compared on different scales without saying so. Memory and disk
   keep their own scales.
 - A house whose details macOS does not give has frosted windows: "macOS keeps this private".
+- Journeys carry a badge on every step, and the slow-down factor is printed ("5,000 times slower").
 - Slowed-down motion is called that: a program that lived 3 ms walks for a second,
   and the text says "was here for a moment".
 
-## 4. Can egui draw it?
+## 5. Can egui draw it?
 
 Yes. Probe: a 1040 x 780 window with egui 0.38 and its default wgpu renderer, 30 labels,
 100 moving dots, one figure in ten moving. Lowest and highest of four runs
@@ -256,7 +334,7 @@ What follows:
 (15 drawing, 5 data), 10% when only lights change, 0 when hidden.** For comparison, City
 now costs about 9% and Pointers about 12%.
 
-## 5. Ways to build it
+## 6. Ways to build it
 
 | Option | Adds | Risk and upkeep |
 |---|---|---|
@@ -272,7 +350,7 @@ added later as an opt-in without touching the drawing. Whether `SMAppService` ac
 ad hoc signed root helper is untested; Apple's page says registration needs the user's approval
 ([SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice)).
 
-## 6. Build steps
+## 7. Build steps
 
 Each step can ship alone. Budgets are for the whole app with the view open, data included,
 in % of one core, measured over 30 s on a calm Mac. `cargo test` must stay green, and each step
@@ -287,16 +365,35 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   are 32-bit) or reused process ids give no spikes; no change means no repaint.
 - *Budget:* 10%, of which data 2%. Redraws at 15 frames.
 
-**Step 2. Moving in, moving out.**
+**Step 2. First journey: "I pressed a key".**
+- *See:* press Space in the view and follow it from the keyboard to the screen in slow motion, with
+  the real times of this press.
+- *Data:* the event's own time stamp, the time diskclean got it, the time its picture was handed over.
+- *Files:* new `src/gui/journey.rs` (steps, badges, player), `src/gui.rs`, `src/gui/city.rs` (button).
+- *Test:* first check that the time stamps can be read; if not, start with "I saved a file", which is
+  already measured. Times are in order and never negative; each step has a badge and a source.
+- *Then:* let a child try it, and write down what they think is happening. If the idea does not
+  land, change it here, before the bigger steps.
+- *Budget:* 12% while playing, 0 extra otherwise.
+
+**Step 3. The machine.**
+- *See:* the floor plan: cores, desk, painter, warehouse and screen, with traffic between them.
+- *Data:* IOReport (core load and speed, memory traffic, GPU, SSD, interrupts, frames), 1 a second.
+- *Files:* `src/sys.rs` (IOReport calls), `src/live.rs`, new `src/gui/machine.rs`.
+- *Test:* a program that copies a known amount of memory shows that rate, give or take 10%; a missing
+  or renamed counter hides its part with a note and nothing else breaks.
+- *Budget:* 14%, of which data 2.5%.
+
+**Step 4. Moving in, moving out.**
 - *See:* new processes walk out of their parent's house, and ones that quit leave. A one-line
   ticker says what happened in plain words.
 - *Data:* `kqueue` fork and exit events, then a process list. Many at once become one group ("+30").
 - *Files:* `src/live.rs`, `src/gui/city.rs`.
 - *Test:* start 40 very short programs, expect 40 starts with the right parent; a storm of
   1,000 fake events stays under the figure limit.
-- *Budget:* 13%, of which data 2.5%. At most 20 frames, as City now, until step 3.
+- *Budget:* 13%, of which data 2.5%. At most 20 frames, as City now, until step 5.
 
-**Step 3. One mesh, one town.**
+**Step 5. One mesh, one town.**
 - *See:* the new whole-Mac picture: houses, road, town hall, "small ones", smoother motion.
 - *Data:* as before, plus the responsible app to put helpers in the right house.
 - *Files:* new `src/gui/town.rs` (whole Mac), `src/gui/city.rs` (keeps the app level), `src/monitor.rs` (grouping).
@@ -304,7 +401,7 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   house; houses keep their lots; a replay file makes screenshots repeatable.
 - *Budget:* 17%, now at 30 frames while something travels.
 
-**Step 4. Balloons and trucks.**
+**Step 6. Balloons and trucks.**
 - *See:* network as balloons, disk as trucks, each with its printed size.
 - *Data:* one `nettop` left running while the view is open; disk bytes from step 1.
 - *Files:* `src/live.rs`, `src/monitor.rs`, `src/gui/town.rs`.
@@ -312,15 +409,15 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   number of balloons and trucks, give or take one; `nettop` ends when the view closes.
 - *Budget:* 19%, of which data 4.5%.
 
-**Step 5. Workbenches, sky and signs.**
-- *See:* 8 cores at work, heat in the sky, battery tower, the front app's flag, music notes, GPU paint.
-- *Data:* per-core load, IOReport, thermal state, battery, window owner, CoreAudio, IORegistry.
+**Step 7. Sky and signs.**
+- *See:* heat in the sky, battery tower, the front app's flag, music notes, GPU paint.
+- *Data:* thermal state, battery, window owner, CoreAudio, IORegistry.
 - *Files:* `src/sys.rs`, `src/live.rs`, `src/gui/town.rs`.
 - *Test:* each source made to fail on purpose leaves the rest of the town working; parsers run
   on saved output in `src/testdata/`, with private names removed.
 - *Budget:* 20%, of which data 5%.
 
-**Step 6. Paths.**
+**Step 8. Paths.**
 - *See:* point at a house to see who it is connected to and who started it. Clicking a path explains it.
 - *Data:* pipes, local sockets and local network connections, every 5 s and on hover.
 - *Files:* `src/sys.rs`, `src/live.rs`, `src/gui/town.rs`.
@@ -328,37 +425,53 @@ gets a screenshot with the existing `DISKCLEAN_SHOT` hook.
   link is drawn when the other end is unknown.
 - *Budget:* 20%; paths cost data only while the view is open.
 
-**Step 7. Go inside.**
+**Step 9. Go inside.**
 - *See:* the app level gains threads, live files and paths; the process card explains itself in plain words.
 - *Data:* threads, open files and file positions, for the open app only, 2 a second.
 - *Files:* `src/gui/city.rs`, `src/gui/memmap.rs`, `src/live.rs`.
 - *Test:* a test program reading a big file shows that file as "being read".
 - *Budget:* 17%; only one app is drawn, but its threads and files are read.
 
-**Step 8. Kid mode and honesty panel.**
+**Step 10. More journeys.**
+- *See:* "I saved a file", "I started a program" and "How far is the data?".
+- *Data:* small tests run once, on click, by diskclean itself; each under a second.
+- *Files:* `src/gui/journey.rs`, new `src/probe.rs`.
+- *Test:* memory is slower than cache on every run; the test file is always removed.
+- *Budget:* one core for under a second, on click only.
+
+**Step 11. Kid mode and honesty panel.**
 - *See:* big words, few labels, a guided "What is happening?" tour, the "?" panel, and a
   still version for people who turn motion off in macOS.
 - *Files:* `src/gui/town.rs`, `src/gui/keys.rs`, `README.md`.
 - *Test:* every moving thing has a plain sentence and a named source (a table in code that a
-  test walks); then try it with a real child and write down what they think each thing is.
+  test walks); then a second try with a child, on the whole view.
 - *Budget:* no change.
 
 **Later, only if wanted: admin helper** behind the `LiveSource` seam (option C).
+It would add the order of single kernel events and which thread runs on which core.
 
-## 7. What is still unknown
+**Later, deeper: inside a core.** A teaching view of how one instruction runs, down to a drawn
+transistor. The program would be our own demo, stepped slowly like the Pointers view. Everything
+below "instructions and cycles" is explained, not live.
 
+## 8. What is still unknown
+
+- Whether the time stamp of a key press can be read from egui's window, and how exact it is.
+- Which interrupt names belong to the keyboard and trackpad. The guess comes from the names.
+- Whether the chip counters keep their names on other Macs or after a macOS update.
 - Root tools, permissions and any helper: read about, not run.
 - Behavior on other Macs. Intel and other chips have different core, GPU and sensor names.
 - Cost of long use on battery. Probes ran for seconds.
 - Work that `nettop`, FSEvents and the GPU list cause in other system services.
 - Whether start events keep up on a very busy Mac (thousands of starts a second).
-- Whether children read the picture as meant. Only step 8 can tell.
+- Whether children read the picture as meant. Steps 2 and 11 test that.
 
 ## Decisions for the owner
 
 1. May the town replace City's whole-Mac level? Recommended: yes.
-2. May it use private Apple calls for core speed, temperature and helper grouping, knowing an
-   update can break them? Recommended: yes, with each one optional.
+2. May it use private Apple calls, knowing an update can break them? The whole machine level
+   depends on them, and so do temperature and helper grouping. Recommended: yes, with each
+   one optional.
 3. Is an admin helper ever wanted, for file names and thread-to-core? Recommended: not now.
 4. Is up to 20% of one core fine while the town is open and busy? City now takes about 9%.
    A calmer town at 15 frames would stay near 12%.
