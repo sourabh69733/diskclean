@@ -5,6 +5,7 @@ mod cleaner;
 mod explore;
 mod images;
 mod keys;
+mod lens;
 mod memmap;
 mod ask;
 pub use keys::global_key;

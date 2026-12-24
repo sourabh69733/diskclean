@@ -11,6 +11,8 @@ mod fmt;
 mod gui;
 mod guard;
 mod history;
+#[cfg(feature = "gui")]
+mod lab;
 mod mcp;
 mod monitor;
 mod past;
