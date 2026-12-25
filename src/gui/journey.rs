@@ -128,8 +128,8 @@ const START: [Step; 5] = [
 ];
 
 const FAR: [Step; 4] = [
-    step(Set::Pocket, true, "Pocket", "First look: in the pocket", "Each worker in the chip has a tiny pocket right at hand. What was just used is still in there.", "Average of 200,000 fetches from 32 KB. Grown-ups call this the L1 cache."),
-    step(Set::Shelf, true, "Shelf", "Then: on the shelf nearby", "Not in the pocket? The workers of a team share a shelf. It holds much more, but takes a few steps.", "Average of 200,000 fetches from 2 MB. Grown-ups call this the L2 cache."),
+    step(Set::Pocket, true, "Pocket", "First look: in the pocket", "Each worker in the chip has a tiny pocket right at hand. What was just used is still in there.", "Average of 25,000 fetches from 32 KB. Grown-ups call this the L1 cache."),
+    step(Set::Shelf, true, "Shelf", "Then: on the shelf nearby", "Not in the pocket? The workers of a team share a shelf. It holds much more, but takes a few steps.", "Average of 25,000 fetches from 2 MB. Grown-ups call this the L2 cache."),
     step(Set::Desk, true, "Memory", "Then: on the big desk", "Everything open right now lies here, in memory. It is outside the workshop, so the worker has to wait.", "Average of 200,000 fetches from all over 96 MB, in no order."),
     step(Set::Store, true, "SSD", "At last: the warehouse", "Everything else is far away on the SSD. In that time a worker could do a huge pile of other work, and does.", "Average of 60 reads of 16 KB each, from a file that was not in memory."),
 ];

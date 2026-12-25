@@ -120,8 +120,9 @@ struct Line {
 }
 
 /// Seconds a step when each one says where the next is, in no order, so
-/// nothing can be fetched ahead.
-fn chase(bytes: usize, steps: usize) -> f64 {
+/// nothing can be fetched ahead. The best of `rounds`: others also want the
+/// core and the memory.
+fn chase(bytes: usize, steps: usize, rounds: usize) -> f64 {
     let n = bytes / size_of::<Line>();
     let mut order: Vec<u32> = (0..n as u32).collect();
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
@@ -142,12 +143,13 @@ fn chase(bytes: usize, steps: usize) -> f64 {
         }
         black_box(at)
     };
-    let at = walk(n.min(steps), 0);
-    // The best of five: others also want the core and the memory.
-    (0..5)
+    let mut at = walk(n.min(steps), 0);
+    (0..rounds)
         .map(|_| {
             let t = Instant::now();
-            walk(steps, at);
+            // On from where the last one ended: the same way again would be
+            // in the cache by now.
+            at = walk(steps, at);
             t.elapsed().as_secs_f64() / steps as f64
         })
         .fold(f64::MAX, f64::min)
@@ -177,7 +179,7 @@ fn ssd() -> Option<f64> {
 pub fn far() -> Far {
     // SAFETY: only this thread; asks for a fast core, as for work a person waits for.
     unsafe { pthread_set_qos_class_self_np(0x21, 0) };
-    Far { small: chase(32 << 10, 200_000), big: chase(2 << 20, 200_000), memory: chase(96 << 20, 200_000), ssd: ssd() }
+    Far { small: chase(32 << 10, 25_000, 60), big: chase(2 << 20, 25_000, 60), memory: chase(96 << 20, 200_000, 5), ssd: ssd() }
 }
 
 #[cfg(test)]
