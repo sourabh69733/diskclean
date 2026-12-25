@@ -657,8 +657,10 @@ impl Renderer {
         if self.canvas.as_ref().is_some_and(|c| c.size == size) {
             return;
         }
-        let target = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let both = target | wgpu::TextureUsages::TEXTURE_BINDING;
+        let both = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        // Only used while a picture is drawn: on Apple's chips these never take
+        // memory. That saves 48 bytes a pixel.
+        let target = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
         let flat = view(&texture(d, size, HDR, 1, 1, both));
         let sizes: Vec<[u32; 2]> = (1..=BLURS).map(|k| size.map(|s| (s >> k).max(1))).collect();
         let small: Vec<wgpu::TextureView> = sizes.iter().map(|s| view(&texture(d, *s, HDR, 1, 1, both))).collect();
