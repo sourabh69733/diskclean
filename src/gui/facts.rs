@@ -12,6 +12,7 @@ pub(super) enum Sign {
     Truck,
     Balloon,
     Beam,
+    Heat,
     Note,
     Flag,
     Lights,
@@ -28,8 +29,8 @@ pub(super) enum Sign {
     Message,
 }
 
-pub(super) const ALL: [Sign; 20] = [
-    Sign::Window, Sign::Shutter, Sign::Walker, Sign::Truck, Sign::Balloon, Sign::Beam, Sign::Note, Sign::Flag, Sign::Lights, Sign::Battery, Sign::Sky, Sign::Desk, Sign::Page, Sign::Tile, Sign::Core, Sign::Cart, Sign::Stick, Sign::Picture, Sign::Knock, Sign::Message,
+pub(super) const ALL: [Sign; 21] = [
+    Sign::Window, Sign::Shutter, Sign::Walker, Sign::Truck, Sign::Balloon, Sign::Beam, Sign::Heat, Sign::Note, Sign::Flag, Sign::Lights, Sign::Battery, Sign::Sky, Sign::Desk, Sign::Page, Sign::Tile, Sign::Core, Sign::Cart, Sign::Stick, Sign::Picture, Sign::Knock, Sign::Message,
 ];
 
 /// How close it is to the real thing.
@@ -74,6 +75,7 @@ impl Sign {
             Sign::Truck => f("Truck", "Files are brought from the warehouse, or taken there. Each truck carries the amount written below.", "Bytes that each process read and wrote on disk", How::Counted),
             Sign::Balloon => f("Balloon", "Messages fly to the internet, or arrive from it.", "Bytes that each process sent and got, from nettop, every second", How::Counted),
             Sign::Beam => f("Beam from a roof", "This app is drawing pictures with the graphics chip.", "GPU time of each process", How::Counted),
+            Sign::Heat => f("Red glow", "This house makes the Mac warm. Power that goes in comes out as heat.", "Energy of each process, counted by macOS; graphics by GPU time; a guess for programs of macOS", How::Counted),
             Sign::Note => f("Music notes", "This app is playing something: music, a video or a call.", "The sound system of macOS", How::Sampled),
             Sign::Flag => f("Flag", "This is the app you are using.", "The app in front, from macOS", How::Sampled),
             Sign::Lights => f("String of lights", "These two talk with each other. The dots only show the line, not how much is said.", "Pipes, sockets and local connections, every 5 seconds", How::Sampled),
@@ -102,10 +104,11 @@ impl From<&town::Who> for Sign {
     }
 }
 
-const HIDDEN: [&str; 6] = [
+const HIDDEN: [&str; 7] = [
     "What is inside your files, messages and web pages. diskclean never reads it.",
     "Which program causes the traffic between memory and chip. The chip only counts the sum.",
     "The inside of programs that belong to macOS or to another user. macOS keeps them private.",
+    "The temperature of one app. Sensors only feel parts of the chip, so we show the power each app takes.",
     "What runs inside Docker's virtual machine: it is one big house here.",
     "Programs that live shorter than about a thousandth of a second can be missed.",
     "Single steps of the chip. Billions happen every second.",

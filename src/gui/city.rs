@@ -41,6 +41,7 @@ struct Load {
     /// Compressed or swapped out, part of `mem`.
     dark: u64,
     cpu: f32,
+    power: monitor::Watts,
     read: u64,
     write: u64,
 }
@@ -55,6 +56,7 @@ impl Load {
         self.mem += p.mem;
         self.dark += dark.min(p.mem);
         self.cpu += p.cpu;
+        self.power.add(p.power);
         self.read += p.read;
         self.write += p.write;
     }
@@ -77,6 +79,8 @@ struct Tower {
     shown: f32,
     /// Quit: sinks into the ground, then its slot is free.
     gone: bool,
+    /// Heat on screen, 0 to 1; moves toward that of `load`.
+    warm: f32,
     /// Disk traffic not yet put on a truck.
     out: f32,
     inn: f32,
@@ -377,7 +381,7 @@ impl City {
             let slot = (0..).find(|s| self.towers.iter().all(|t| t.slot != *s)).unwrap_or(0);
             // On opening, the city is already standing.
             let shown = if first { l.mem as f32 } else { 0.0 };
-            let mut t = Tower { shown, load: l, windows: Vec::new(), grown: if first { 1.0 } else { 0.0 }, slot, gone: false, out: 0.0, inn: 0.0 };
+            let mut t = Tower { shown, load: l, windows: Vec::new(), grown: if first { 1.0 } else { 0.0 }, slot, gone: false, warm: 0.0, out: 0.0, inn: 0.0 };
             t.move_in();
             self.towers.push(t);
         }
@@ -439,6 +443,11 @@ impl City {
             let full = if t.gone { 0.0 } else { 1.0 };
             if t.grown != full {
                 t.grown = if t.gone { t.grown - dt } else { t.grown + dt }.clamp(0.0, 1.0);
+                moving = true;
+            }
+            let d = warmth(t.load.power.all()) - t.warm;
+            if d.abs() > 0.01 {
+                t.warm += d * k;
                 moving = true;
             }
             t.out += t.load.write as f32 * dt / unit;
@@ -621,6 +630,7 @@ impl City {
             icon: face.and_then(|f| f.slot),
             name: t.load.title(),
             gpu: t.load.pids.iter().filter_map(|p| signs.gpu.get(p)).sum(),
+            warm: t.warm,
             sound: t.load.pids.iter().any(|p| signs.sound.contains(p)),
             hall: t.load.key == HALL,
         }
@@ -648,6 +658,11 @@ impl City {
         self.faces.insert(t.load.key.clone(), Face { slot, color });
         true
     }
+}
+
+/// How strong a house glows: not below a tenth of a watt, full at 4 W.
+fn warmth(watts: f32) -> f32 {
+    ((watts - 0.1) / 3.9).clamp(0.0, 1.0).sqrt()
 }
 
 /// Bytes one truck carries: the smallest round size that keeps the road under
@@ -973,6 +988,7 @@ impl Gui {
 
         let loads = || c.towers.iter().map(|t| &t.load).chain(c.cottages.iter().flatten().map(|h| &h.load));
         let sum = |f: fn(&Load) -> u64| loads().map(f).sum::<u64>();
+        let made = c.towers.iter().filter(|t| !t.gone).map(|t| t.load.power.all()).chain(c.cottages.iter().flatten().map(|h| h.load.power.all())).sum::<f32>();
         let (mem, dark, read, write) = (sum(|l| l.mem) + c.hidden.1, sum(|l| l.dark), sum(|l| l.read), sum(|l| l.write));
         let unit = truck_size(read + write);
         let parcel = net::balloon_size(c.flow as u64);
@@ -1151,7 +1167,7 @@ impl Gui {
                 17.0,
                 LIT,
             ),
-            (format!("{} of memory, {} of it packed away · {}{}", size(mem), size(dark), traffic(read, write), if c.flow >= 1.0 { format!(" · network {}", rate(c.flow as u64)) } else { String::new() }), 12.5, white),
+            (format!("{} of memory, {} of it packed away{} · {}{}", size(mem), size(dark), if made >= 0.05 { format!(" · {made:.1} W of heat") } else { String::new() }, traffic(read, write), if c.flow >= 1.0 { format!(" · network {}", rate(c.flow as u64)) } else { String::new() }), 12.5, white),
             (format!("last 10 s: {came} {} started, {went} quit", if came == 1 { "program" } else { "programs" }), 12.5, white),
         ];
         if c.hidden.0 > 0 {
@@ -1177,15 +1193,16 @@ impl Gui {
         }
         // Key of the picture, along the bottom.
         let keys = [
-            (LIT, "lit = working now".to_string()),
-            (DARK, "shutters = packed-away memory".into()),
-            (OUT, "leaves the app".into()),
-            (INN, "comes to it".into()),
+            (LIT, "lit = working".to_string()),
+            (DARK, "shutters = packed memory".into()),
+            (Color32::from_rgb(235, 70, 30), "red glow = makes heat".into()),
+            (OUT, "goes out".into()),
+            (INN, "comes in".into()),
             (white, format!("truck = {} of files", size(unit))),
             (white, format!("balloon = {} of network", size(parcel))),
-            (Color32::from_rgb(150, 200, 255), "beam = draws with the GPU".into()),
+            (Color32::from_rgb(150, 200, 255), "beam = graphics".into()),
         ];
-        let kids = [(LIT, "light on = somebody works".to_string()), (OUT, "truck = files".into()), (INN, "balloon = internet".into()), (GREEN, "people = programs that come and go".into())];
+        let kids = [(LIT, "light on = somebody works".to_string()), (Color32::from_rgb(235, 70, 30), "red glow = works hard, gets hot".into()), (OUT, "truck = files".into()), (INN, "balloon = internet".into()), (GREEN, "people = programs that come and go".into())];
         let keys = if few { &kids[..] } else { &keys[..] };
         let small = if few { 14.0 } else { 11.5 };
         let gals: Vec<_> = keys.iter().map(|(c, t)| (*c, p.layout_no_wrap(t.clone(), FontId::proportional(small), white))).collect();
@@ -1294,6 +1311,9 @@ impl Gui {
             };
             if let Some(f) = &l.folder {
                 s += &format!("\nWorks in {f}");
+            }
+            if let Some(w) = monitor::watts(l.power) {
+                s += &format!("\nMakes {w} of heat");
             }
             if l.read + l.write > 0 {
                 s += &format!("\n{}", traffic(l.read, l.write));
@@ -1532,6 +1552,12 @@ mod tests {
         c.flow_at = Instant::now().checked_sub(Duration::from_secs(3));
         c.send(Vec::new(), 1.0);
         assert_eq!(c.flow, 0.0);
+    }
+
+    #[test]
+    fn only_real_heat_glows() {
+        assert_eq!([0.0, 0.1, 4.0, 50.0].map(warmth), [0.0, 0.0, 1.0, 1.0]);
+        assert!(warmth(1.0) > 0.4 && warmth(1.0) < 0.6);
     }
 
     #[test]

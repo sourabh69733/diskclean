@@ -193,6 +193,8 @@ pub struct Block<'a> {
     pub name: &'a str,
     /// Share of the GPU it uses.
     pub gpu: f32,
+    /// How much heat it makes, 0 to 1.
+    pub warm: f32,
     pub sound: bool,
     /// macOS itself: the town hall.
     pub hall: bool,
@@ -547,7 +549,7 @@ impl Town {
             let logo = if i == parts.len().saturating_sub(if parts.len() > 2 { 2 } else { 1 }) { b.icon } else { None };
             s.add(
                 Shape::Box,
-                Thing::new(Kind::Tower, [at[0], lo, at[1]], [w, hi - lo, w], b.color).glow(glow).a([many, first, cut, b.seed]).b([mean, logo.unwrap_or(0) as f32, logo.is_some() as u8 as f32, lo]),
+                Thing::new(Kind::Tower, [at[0], lo, at[1]], [w, hi - lo, w], b.color).glow(glow).a([many, first, cut, b.seed]).b([mean, logo.unwrap_or(0) as f32, logo.is_some() as u8 as f32 + b.warm.clamp(0.0, 1.0) * 0.4, lo]),
             );
             if last && !b.hall {
                 self.roof(s, b, [at[0], hi, at[1]], w, h);
@@ -575,6 +577,10 @@ impl Town {
         }
         if b.grown < 1.0 {
             s.add(Shape::Box, Thing::new(Kind::Ring, [at[0], 0.04, at[1]], [2.4, 0.002, 2.4], [1.0, 0.8, 0.4]).glow(2.0).a([b.grown, 0.0, 0.0, 0.0]));
+        }
+        if b.warm > 0.0 {
+            // The ground around a hot house glows too.
+            s.add(Shape::Box, Thing::new(Kind::Spot, [at[0], 0.032, at[1]], [2.5, 0.002, 2.5], [1.0, 0.20, 0.03]).glow(1.5 * b.warm));
         }
         // Light that falls out of the windows.
         s.add(Shape::Box, Thing::new(Kind::Spot, [at[0], 0.03, at[1]], [2.1, 0.002, 2.1], [1.0, 0.66, 0.32]).glow(0.7 * mean * s.look.lamps));
@@ -795,6 +801,7 @@ mod tests {
                     icon: (i < 6).then_some(i as u32),
                     name: "app",
                     gpu: if i == 1 { 0.5 } else { 0.0 },
+                    warm: [0.0, 0.3, 0.0, 1.0, 0.0, 0.6][i % 6],
                     sound: i == 4,
                     hall: i == 2,
                 }
@@ -812,7 +819,7 @@ mod tests {
     #[test]
     fn a_tower_behind_another_one_is_out_of_sight() {
         let (mut t, _, _, _) = town();
-        let b = |slot: usize, share: f32| Block { slot, share, grown: 1.0, packed: 0.0, lit: vec![], seed: 0.9, color: [0.5; 3], icon: None, name: "app", gpu: 0.0, sound: false, hall: false };
+        let b = |slot: usize, share: f32| Block { slot, share, grown: 1.0, packed: 0.0, lit: vec![], seed: 0.9, color: [0.5; 3], icon: None, name: "app", gpu: 0.0, warm: 0.0, sound: false, hall: false };
         // Straight from the front: the lot in the middle hides the one behind it.
         t.camera.now = Eye { target: [0.0, 0.5, 0.0], yaw: 0.0, pitch: 0.08, dist: 14.0 };
         let back = (0..49).find(|i| t.plan.lot(*i) == [0.0, -PITCH]).unwrap();

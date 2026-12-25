@@ -294,6 +294,14 @@ fn facade(o: Out) -> Wall {
     // Ledge between floors, and the edge of the roof.
     r.color *= 1.0 - 0.25 * (1.0 - aa(f.y - 0.05, w.y)) * (1.0 - far);
 
+    // Heat: the walls glow like embers, most near the ground. b.z holds the
+    // logo flag (0 or 1) plus 0.4 times the heat.
+    let hot = fract(o.b.z) * 2.5;
+    let high = y + o.b.w;
+    let ember = hot * (0.30 + 0.70 * exp(-high * 1.1)) * (0.75 + 0.5 * noise(vec2f(x * 3.0, high * 3.0)));
+    r.color = mix(r.color, vec3f(0.42, 0.07, 0.02), ember * 0.75 * (1.0 - 0.6 * m));
+    r.glow += vec3f(1.0, 0.17, 0.02) * ember * mix(1.0, 0.25, m) * 0.9;
+
     if o.b.z > 0.5 {
         let s = min(width * 0.62, o.size.y * 0.6);
         let q = vec2f(x - width * 0.5, o.size.y - 0.07 - s * 0.5 - y) / s + 0.5;
