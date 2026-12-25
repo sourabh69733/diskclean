@@ -30,6 +30,10 @@ const WAIT: Duration = Duration::from_millis(1300);
 struct Load {
     key: String,
     name: String,
+    /// Says more than `name` when several have the same one.
+    title: Option<String>,
+    /// Where it works, for those with a `title`.
+    folder: Option<String>,
     pid: Option<u32>,
     /// All its processes; one for a process's own building.
     pids: Vec<u32>,
@@ -42,6 +46,10 @@ struct Load {
 }
 
 impl Load {
+    fn title(&self) -> &str {
+        self.title.as_ref().unwrap_or(&self.name)
+    }
+
     fn add(&mut self, p: &monitor::Proc, dark: u64) {
         self.pids.push(p.pid);
         self.mem += p.mem;
@@ -504,8 +512,8 @@ impl City {
 
     fn name_at(&self, s: Spot) -> &str {
         match s {
-            Spot::Lot(i) => self.towers.iter().find(|t| t.slot == i).map_or("", |t| &t.load.name),
-            Spot::Cottage(i) => self.cottages.get(i).and_then(Option::as_ref).map_or("", |c| &c.load.name),
+            Spot::Lot(i) => self.towers.iter().find(|t| t.slot == i).map_or("", |t| t.load.title()),
+            Spot::Cottage(i) => self.cottages.get(i).and_then(Option::as_ref).map_or("", |c| c.load.title()),
         }
     }
 
@@ -611,7 +619,7 @@ impl City {
             seed,
             color: face.map_or_else(|| town::hue(town::seed(&t.load.name)), |f| f.color),
             icon: face.and_then(|f| f.slot),
-            name: &t.load.name,
+            name: t.load.title(),
             gpu: t.load.pids.iter().filter_map(|p| signs.gpu.get(p)).sum(),
             sound: t.load.pids.iter().any(|p| signs.sound.contains(p)),
             hall: t.load.key == HALL,
@@ -660,6 +668,42 @@ fn short_name(proc_name: &str, app: &str) -> String {
     }
 }
 
+/// Gives processes with the same name a title: the folder they work in, with
+/// a number when that is the same too. Without a folder they stay as they are.
+fn tell_apart(v: &mut [Load], folder: impl Fn(u32) -> Option<PathBuf>) {
+    let mut many: HashMap<String, usize> = HashMap::new();
+    for l in v.iter() {
+        *many.entry(l.name.clone()).or_default() += 1;
+    }
+    let place = |l: &Load| l.pid.and_then(&folder).and_then(|p| Some((place_name(&p)?, p)));
+    // The most common name goes without saying, if all of them have a folder.
+    let common = many.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))).map(|m| m.0.clone()).filter(|c| v.iter().filter(|l| l.name == *c).all(|l| place(l).is_some()));
+    let mut had: HashMap<String, usize> = HashMap::new();
+    let mut order: Vec<usize> = (0..v.len()).filter(|i| many[&v[*i].name] > 1).collect();
+    order.sort_by_key(|i| v[*i].pid);
+    for i in order {
+        let l = &mut v[i];
+        let Some((place, path)) = place(l) else { continue };
+        let base = if common.as_ref() == Some(&l.name) { place } else { format!("{}: {place}", l.name) };
+        let n = had.entry(base.clone()).or_default();
+        *n += 1;
+        l.title = Some(if *n > 1 { format!("{base} {n}") } else { base });
+        l.folder = Some(sys::short(&path));
+    }
+}
+
+/// The project a folder belongs to. None for `/`, where everything starts
+/// that nobody gave a folder.
+fn place_name(path: &Path) -> Option<String> {
+    if path == sys::home() {
+        return Some("home folder".into());
+    }
+    // Claude Code works in copies of a project: project/.claude/worktrees/copy.
+    let text = path.to_string_lossy();
+    let project = text.split_once("/.claude/worktrees/").map_or(path, |p| Path::new(p.0));
+    project.file_name().map(|n| cut(&n.to_string_lossy()))
+}
+
 /// Job of each Chromium helper, from its `--type` and `--utility-sub-type`
 /// arguments; the process name alone is just "Helper".
 fn roles() -> HashMap<u32, String> {
@@ -678,6 +722,8 @@ fn parse_role(line: &str) -> Option<(u32, String)> {
                 "renderer" => Some("Renderer".to_string()),
                 _ => role,
             };
+        } else if a == "--extension-process" {
+            role = Some("Extension".to_string());
         } else if let Some(t) = a.strip_prefix("--utility-sub-type=") {
             // "network.mojom.NetworkService" is "Network".
             let t = t.rsplit('.').next().unwrap_or(t);
@@ -854,7 +900,11 @@ impl Gui {
                 self.city.back();
             }
             let title = match (&self.city.app, &self.city.inside) {
-                (_, Some((pid, n))) => format!("Inside {n} ({pid})"),
+                (_, Some((pid, n))) => match self.city.towers.iter().find(|t| t.load.pid == Some(*pid)).and_then(|t| t.load.title.as_ref()) {
+                    Some(t) if !t.starts_with(n.as_str()) => format!("Inside {n}: {t} ({pid})"),
+                    Some(t) => format!("Inside {t} ({pid})"),
+                    None => format!("Inside {n} ({pid})"),
+                },
                 (Some(a), _) => format!("City of {a}"),
                 _ => "City: whole Mac".into(),
             };
@@ -1233,7 +1283,7 @@ impl Gui {
             if few {
                 let n = awake(l);
                 let what = if n == 0 { "Everybody in there is asleep".into() } else if l.pid.is_some() { "Works right now".into() } else { format!("{n} of {} work right now", l.pids.len()) };
-                return format!("{}\n{what}\nTakes {} of space\nClick to go in", l.name, size(l.mem));
+                return format!("{}\n{what}\nTakes {} of space\nClick to go in", l.title(), size(l.mem));
             }
             let mut s = format!("{}{}\n{}, {} compressed or swapped\n{:.0}% CPU", l.name, l.pid.map_or(String::new(), |p| format!(" ({p})")), size(l.mem), size(l.dark), l.cpu);
             let n = awake(l);
@@ -1242,6 +1292,9 @@ impl Gui {
                 (Some(_), _) => "\nAwake: working right now".to_string(),
                 _ => format!("\n{n} of {} processes awake", l.pids.len()),
             };
+            if let Some(f) = &l.folder {
+                s += &format!("\nWorks in {f}");
+            }
             if l.read + l.write > 0 {
                 s += &format!("\n{}", traffic(l.read, l.write));
             }
@@ -1366,27 +1419,31 @@ impl Gui {
                 }
                 v
             }
-            Some(app) => snap
-                .procs
-                .iter()
-                .zip(&own)
-                .filter(|(_, a)| if app == HALL { hall(a) } else { *a == app })
-                .map(|(p, _)| {
-                    let name = if app == HALL { p.name.clone() } else { Some(short_name(&p.name, app)).filter(|n| n != "Helper").or_else(|| sh.roles.get(&p.pid).cloned()).unwrap_or_else(|| "Helper".into()) };
-                    let mut l = Load { key: p.pid.to_string(), name, pid: Some(p.pid), ..Load::default() };
-                    l.add(p, sh.dark.get(&p.pid).copied().unwrap_or(0));
-                    l
-                })
-                .collect(),
+            Some(app) => {
+                let mut v: Vec<Load> = snap
+                    .procs
+                    .iter()
+                    .zip(&own)
+                    .filter(|(_, a)| if app == HALL { hall(a) } else { *a == app })
+                    .map(|(p, _)| {
+                        let name = if app == HALL { p.name.clone() } else { Some(short_name(&p.name, app)).filter(|n| n != "Helper").or_else(|| sh.roles.get(&p.pid).cloned()).unwrap_or_else(|| "Helper".into()) };
+                        let mut l = Load { key: p.pid.to_string(), name, pid: Some(p.pid), ..Load::default() };
+                        l.add(p, sh.dark.get(&p.pid).copied().unwrap_or(0));
+                        l
+                    })
+                    .collect();
+                tell_apart(&mut v, sys::folder_of);
+                v
+            }
         }
     }
 
-    /// Background reads for the open city: compressed memory once a minute
-    /// (`top` works a whole second for it, and it changes slowly), and
+    /// Background reads for the open city: compressed memory and
+    /// the jobs of the helpers every 20 s, and
     /// the app's folders once per visit.
     fn city_collect(&mut self, ctx: &egui::Context, live: bool) {
         let c = &mut self.city;
-        if live && c.dark_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) && !c.dark_busy.swap(true, Relaxed) {
+        if live && c.dark_at.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) && !c.dark_busy.swap(true, Relaxed) {
             c.dark_at = Some(Instant::now());
             let (sh, busy) = (Arc::clone(&c.shared), Arc::clone(&c.dark_busy));
             std::thread::spawn(move || {
@@ -1434,6 +1491,26 @@ mod tests {
         assert!(c.towers.iter().all(|t| !t.gone), "b stays a while");
         c.update(vec![load("a", 100), load("b", 14), load("c", 19)]);
         assert!(c.towers.iter().any(|t| t.gone && t.load.key == "b"));
+    }
+
+    #[test]
+    fn same_names_are_told_apart_by_folder() {
+        let l = |pid: u32, name: &str| Load { key: pid.to_string(), name: name.into(), pid: Some(pid), ..Load::default() };
+        let mut v = vec![l(9, "agent"), l(2, "agent"), l(3, "agent"), l(4, "agent"), l(5, "bash"), l(6, "bash"), l(7, "one")];
+        tell_apart(&mut v, |pid| match pid {
+            2 | 5 => Some("/w/shop".into()),
+            9 => Some("/w/shop/.claude/worktrees/blue-fox".into()),
+            3 | 7 => Some("/w/blog".into()),
+            4 => Some("/w/blog".into()),
+            _ => None,
+        });
+        let t: Vec<&str> = v.iter().map(Load::title).collect();
+        assert_eq!(t, ["shop 2", "shop", "blog", "blog 2", "bash: shop", "bash", "one"]);
+        let mut page = vec![l(1, "Renderer"), l(2, "Renderer"), l(3, "Renderer")];
+        tell_apart(&mut page, |pid| Some(if pid == 2 { "/w/shop" } else { "/" }.into()));
+        assert_eq!(page.iter().map(Load::title).collect::<Vec<_>>(), ["Renderer", "Renderer: shop", "Renderer"]);
+        assert!(v[0].folder.as_ref().unwrap().ends_with("blue-fox"), "the tooltip has all of it");
+        assert_eq!(sys::folder_of(std::process::id()), std::env::current_dir().ok());
     }
 
     #[test]
