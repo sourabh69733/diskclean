@@ -290,7 +290,10 @@ impl Town {
         let same = |m: &&mut Mover| m.who == Who::Walker(comes) && m.way == (from, to) && m.gone < 0.5;
         if let Some(m) = self.movers.iter_mut().find(same) {
             m.many += 1;
-            m.label = String::new();
+            // A mixed group has no name.
+            if m.label != label {
+                m.label.clear();
+            }
             return;
         }
         if walkers >= CROWD {
@@ -705,6 +708,18 @@ impl Town {
         [at[0], 0.32, at[1]]
     }
 
+    /// False when a tower other than `own` stands in front of this point.
+    pub fn in_sight(&self, rect: Rect, at: V3, blocks: &[Block], own: Option<usize>) -> bool {
+        let eye = self.camera.ray(rect, rect.center()).0;
+        let way: V3 = std::array::from_fn(|i| at[i] - eye[i]);
+        let far = way.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let ray = (eye, unit(way));
+        blocks.iter().filter(|b| Some(b.slot) != own).all(|b| {
+            let (p, (w, h)) = (self.plan.lot(b.slot), b.size());
+            hit(ray, [p[0], 0.0, p[1]], [w, h, w]).is_none_or(|d| d > far - 0.05)
+        })
+    }
+
     /// What is under the mouse, nearest first.
     pub fn pick(&self, rect: Rect, mouse: Pos2, blocks: &[Block], homes: &[Option<Home>], depots: &[Depot]) -> Option<Pick> {
         let ray = self.camera.ray(rect, mouse);
@@ -731,12 +746,12 @@ pub fn sky(hour: f32) -> Look {
     let day = Look {
         sun: unit([-0.55, 0.70, 0.45]),
         sun_strength: 1.0,
-        sun_color: [1.45, 1.32, 1.12],
-        ambient: [0.36, 0.45, 0.60],
-        bounce: [0.20, 0.18, 0.15],
-        zenith: [0.10, 0.24, 0.58],
-        horizon: [0.50, 0.62, 0.76],
-        fog: 0.0065,
+        sun_color: [1.62, 1.42, 1.12],
+        ambient: [0.32, 0.44, 0.66],
+        bounce: [0.20, 0.19, 0.14],
+        zenith: [0.035, 0.15, 0.56],
+        horizon: [0.36, 0.56, 0.86],
+        fog: 0.0040,
         clouds: 0.55,
         lamps: 0.0,
     };
@@ -792,6 +807,34 @@ mod tests {
         t.camera.now = t.camera.goal;
         let homes = (0..200).map(|i| (i % 9 > 0).then(|| Home { lit: if dice(i, 80) < 0.3 { 0.8 } else { 0.0 }, seed: dice(i, 81) })).collect();
         (t, blocks(38), homes, vec![Depot { share: Some(1.0) }, Depot { share: Some(0.6) }, Depot { share: Some(0.2) }, Depot { share: None }])
+    }
+
+    #[test]
+    fn a_tower_behind_another_one_is_out_of_sight() {
+        let (mut t, _, _, _) = town();
+        let b = |slot: usize, share: f32| Block { slot, share, grown: 1.0, packed: 0.0, lit: vec![], seed: 0.9, color: [0.5; 3], icon: None, name: "app", gpu: 0.0, sound: false, hall: false };
+        // Straight from the front: the lot in the middle hides the one behind it.
+        t.camera.now = Eye { target: [0.0, 0.5, 0.0], yaw: 0.0, pitch: 0.08, dist: 14.0 };
+        let back = (0..49).find(|i| t.plan.lot(*i) == [0.0, -PITCH]).unwrap();
+        let r = stage::screen(800.0, 600.0);
+        let roof = |b: &Block, t: &Town| [t.plan.lot(b.slot)[0], b.size().1, t.plan.lot(b.slot)[1]];
+        let both = [b(0, 1.0), b(back, 0.2)];
+        assert!(t.in_sight(r, roof(&both[0], &t), &both, Some(0)));
+        assert!(!t.in_sight(r, roof(&both[1], &t), &both, Some(back)));
+        let both = [b(0, 0.2), b(back, 1.0)];
+        assert!(t.in_sight(r, roof(&both[1], &t), &both, Some(back)), "taller than the one in front");
+    }
+
+    #[test]
+    fn a_group_keeps_its_name_only_when_all_have_it() {
+        let mut t = Town::new(Plan::new(3, 2));
+        let (a, b) = (t.plan.lot(0), t.plan.lot(5));
+        for _ in 0..3 {
+            t.walk(a, b, true, [0.5; 3], "ps");
+        }
+        assert_eq!((t.movers.len(), t.movers[0].many, t.movers[0].label.as_str()), (1, 3, "ps"));
+        t.walk(a, b, true, [0.5; 3], "df");
+        assert_eq!((t.movers[0].many, t.movers[0].label.as_str()), (4, ""));
     }
 
     #[test]

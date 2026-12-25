@@ -142,6 +142,7 @@ pub(super) struct City {
     net: net::Feed,
     /// Network bytes a second, smoothed, and what waits for a balloon.
     flow: f32,
+    flow_at: Option<Instant>,
     parcels: HashMap<Option<Spot2>, (f32, f32)>,
     signs: signs::Feed,
     wires: links::Wires,
@@ -162,6 +163,9 @@ pub(super) struct City {
     pub facts: bool,
     /// Stop of the guided tour, and since when.
     tour: Option<(usize, Instant)>,
+    /// The apps the tour talks about: the tallest and the busiest one. They
+    /// stay the same, so that words and picture fit together.
+    cast: [Option<String>; 2],
     calm: Option<Instant>,
     /// Open journey; it covers the city.
     pub journey: Option<journey::Journey>,
@@ -294,12 +298,14 @@ impl City {
             self.town = Town::new(if app.is_some() { Plan::new(2, 1) } else { Plan::new(3, 2) });
         }
         self.dive = None;
+        self.tour = None;
         self.app = app;
         self.inside = None;
     }
 
     pub fn start_tour(&mut self, stop: usize) {
         self.tour = Some((stop, Instant::now()));
+        self.cast = [None, None];
     }
 
     pub fn enter(&mut self, pid: u32, name: String) {
@@ -559,6 +565,12 @@ impl City {
 
     /// Fills balloons with what the network carried in the last second.
     fn send(&mut self, secs: Vec<net::Bytes>, unit: f32) {
+        // Seconds without any traffic are not reported.
+        if !secs.is_empty() {
+            self.flow_at = Some(Instant::now());
+        } else if self.flow_at.is_some_and(|t| t.elapsed() > Duration::from_millis(2500)) {
+            self.flow = 0.0;
+        }
         for s in secs {
             let mut all = 0.0;
             for (pid, (i, o)) in s {
@@ -612,7 +624,8 @@ impl City {
         let app = self.app.as_ref().unwrap_or(&t.load.key);
         let bundle = |exe: &str| exe.find(".app/").map(|i| exe[..i + 4].to_string());
         // In an app's own city only its main program wears the picture.
-        let main = self.app.is_none() || self.towers.iter().all(|o| o.load.mem <= t.load.mem);
+        let rank = |l: &Load| (l.name == "Main", l.mem);
+        let main = self.app.is_none() || self.towers.iter().all(|o| rank(&o.load) <= rank(&t.load));
         let path = procs.iter().filter(|p| &p.app == app).filter_map(|p| bundle(&p.exe)).min_by_key(String::len).filter(|_| main);
         let px = path.and_then(|p| signs::icon(&p, stage::ICON));
         let color = px.as_ref().map_or_else(|| town::hue(town::seed(&t.load.name)), |px| signs::icon_color(px).map(|c| c.powf(2.2)));
@@ -867,12 +880,14 @@ impl Gui {
                 }
                 ui.toggle_value(&mut self.city.kid, "Kids").on_hover_text("Big words and few labels");
                 if self.city.app.is_none() && ui.button("↓ The machine").on_hover_text("Go down to the chip: its workers, its desk and the traffic between them").clicked() {
+                    self.city.tour = None;
                     self.city.machine = Some(machine::View::default());
                 }
                 if self.city.app.is_none() && ui.button("▶ Tour").on_hover_text("What is happening? A walk through the city, with what is going on right now").clicked() {
                     self.city.start_tour(0);
                 }
                 if self.city.app.is_none() && ui.button("▶ Journeys").on_hover_text("Follow a key press, a saved file or a new program on its way through the Mac").clicked() {
+                    self.city.tour = None;
                     self.city.journey = Some(journey::Journey::open(journey::Tale::Key));
                 }
             });
@@ -916,7 +931,7 @@ impl Gui {
         c.frame = Some(now);
         let mut lights = false;
         let mut signs = signs::Signs::default();
-        let mut moving = false;
+        let moving;
         if live {
             c.live.keep(&ctx);
             let state = Arc::clone(&c.live.state);
@@ -929,6 +944,9 @@ impl Gui {
             c.send(secs, parcel as f32);
             signs = c.signs.keep(&ctx);
             moving = c.animate(dt, unit as f32);
+        } else {
+            // Paused: one can still look around.
+            moving = c.town.camera.glide(dt);
         }
         if c.look_up(&self.mon.snap.procs) || moving || c.dive.is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -1006,10 +1024,21 @@ impl Gui {
             let mut tall: Vec<(usize, &Block)> = blocks.iter().enumerate().filter(|(i, _)| !c.towers[*i].gone).collect();
             tall.sort_by(|a, b| b.1.share.total_cmp(&a.1.share));
             tall.sort_by_key(|(i, b)| (hot != Some(Pick::Tower(*i)), !b.hall));
+            // The name of a tower that stands behind another one would seem to
+            // belong to that one.
+            let roof = |b: &Block| {
+                let at = c.town.plan.lot(b.slot);
+                [at[0], b.size().1, at[1]]
+            };
+            tall.retain(|(i, b)| hot == Some(Pick::Tower(*i)) || c.town.in_sight(rect, roof(b), &blocks, Some(b.slot)));
             for (_, b) in tall.iter().take(if few { 6 } else if c.app.is_some() { 14 } else { 16 }) {
-                if let Some(q) = see(head(b)) {
+                if let Some((q, foot)) = see(head(b)).zip(see(roof(b))) {
                     let text = if c.towers.iter().any(|t| t.slot == b.slot && front(t)) { format!("{} (in front)", b.name) } else { b.name.to_string() };
-                    tag(&p, q, &text, big, white, &mut used);
+                    // Higher when there is no room, and a line down to its roof.
+                    let r = [0.0, 1.4, 2.8].iter().find_map(|k| tag(&p, q - Vec2::new(0.0, big * k), &text, big, white, &mut used));
+                    if let Some(r) = r.filter(|r| foot.y - r.bottom() > 3.0) {
+                        p.line_segment([r.center_bottom(), foot], Stroke::new(1.0, Color32::from_white_alpha(120)));
+                    }
                 }
             }
             for (o, how, n) in friends.iter().take(10) {
@@ -1032,8 +1061,11 @@ impl Gui {
                 }
             }
             for m in c.town.movers.iter().filter(|m| !few && matches!(m.who, town::Who::Walker(_))) {
-                let text = if m.many > 1 { format!("+{}", m.many) } else { m.label.clone() };
-                if let Some(q) = see(c.town.place(m)).filter(|_| !text.is_empty()) {
+                if m.label.is_empty() || !c.town.in_sight(rect, c.town.place(m), &blocks, None) {
+                    continue;
+                }
+                let text = if m.many > 1 { format!("{} ×{}", m.label, m.many) } else { m.label.clone() };
+                if let Some(q) = see(c.town.place(m)) {
                     tag(&p, q, &cut(&text), 11.0, if m.who == town::Who::Walker(true) { Color32::from_rgb(150, 255, 170) } else { Color32::from_rgb(255, 170, 150) }, &mut used);
                 }
             }
@@ -1070,7 +1102,7 @@ impl Gui {
                 LIT,
             ),
             (format!("{} of memory, {} of it packed away · {}{}", size(mem), size(dark), traffic(read, write), if c.flow >= 1.0 { format!(" · network {}", rate(c.flow as u64)) } else { String::new() }), 12.5, white),
-            (format!("last 10 s: {came} programs started, {went} quit"), 12.5, white),
+            (format!("last 10 s: {came} {} started, {went} quit", if came == 1 { "program" } else { "programs" }), 12.5, white),
         ];
         if c.hidden.0 > 0 {
             lines.push((format!("{} more without a house ({})", c.hidden.0, size(c.hidden.1)), 12.5, MUTED));
@@ -1128,13 +1160,20 @@ impl Gui {
                 let (at, h) = (c.town.plan.lot(c.towers[i].slot), blocks[i].size().1);
                 near(at[0], h * 0.42, at[1], 4.5 + h * 1.6)
             };
+            let alive = |k: &Option<String>| k.as_ref().is_some_and(|k| c.towers.iter().any(|t| !t.gone && &t.load.key == k));
+            if !alive(&c.cast[0]) {
+                c.cast[0] = c.towers.iter().filter(|t| !t.gone && t.load.key != HALL).max_by_key(|t| t.load.mem).map(|t| t.load.key.clone());
+            }
+            if !alive(&c.cast[1]) || c.cast[1] == c.cast[0] {
+                c.cast[1] = c.towers.iter().filter(|t| !t.gone && t.load.key != HALL && Some(&t.load.key) != c.cast[0].as_ref()).max_by(|a, b| a.load.cpu.total_cmp(&b.load.cpu)).map(|t| t.load.key.clone());
+            }
+            let role = |k: usize| c.towers.iter().enumerate().find(|(_, t)| !t.gone && Some(&t.load.key) == c.cast[k].as_ref());
             let open = |hall: bool| c.towers.iter().enumerate().filter(move |(_, t)| !t.gone && (t.load.key == HALL) == hall);
             stops.push((Some(c.town.home), "This is your Mac, right now".into(), format!("Every building is an app. {all} programs live here. {all_awake} of them are working, the others are asleep.")));
-            let first = open(false).max_by_key(|(_, t)| t.load.mem);
-            if let Some((i, t)) = first {
+            if let Some((i, t)) = role(0) {
                 stops.push((house(i), format!("{} has the tallest tower", t.load.name), format!("Tall means it needs a lot of memory: {}. A lit window means somebody in there works right now.", size(t.load.mem))));
             }
-            if let Some((i, t)) = open(false).filter(|(i, _)| first.is_none_or(|f| f.0 != *i)).max_by(|a, b| a.1.load.cpu.total_cmp(&b.1.load.cpu)) {
+            if let Some((i, t)) = role(1) {
                 stops.push((house(i), format!("{} works the hardest of the others", t.load.name), format!("{} of its {} programs are awake. Click a tower later to fly in and see them.", awake(&t.load), t.load.pids.len())));
             }
             if let Some((i, t)) = open(true).next() {
@@ -1214,7 +1253,8 @@ impl Gui {
             }
             if !friends.is_empty() {
                 let mut names: Vec<&str> = friends.iter().map(|f| c.name_at(f.0)).collect();
-                names.dedup();
+                let mut had = std::collections::HashSet::new();
+                names.retain(|n| had.insert(*n));
                 let more = if names.len() > 4 { format!(" and {} more", names.len() - 4) } else { String::new() };
                 names.truncate(4);
                 s += &format!("\nConnected with {}{more}", names.join(", "));
@@ -1260,6 +1300,7 @@ impl Gui {
         if resp.clicked() && c.dive.is_none() {
             if let Some((at, h, l)) = go {
                 // Fly to it, then go in.
+                c.tour = None;
                 let dest = l.pid.map_or(Dest::App(l.key.clone()), |p| Dest::Process(p, l.name.clone()));
                 let e = c.town.camera.now;
                 c.town.camera.goal = stage::Eye { target: [at[0], h * 0.55, at[1]], yaw: e.yaw, pitch: 0.12, dist: 2.2 };
@@ -1392,6 +1433,27 @@ mod tests {
         assert!(c.towers.iter().all(|t| !t.gone), "b stays a while");
         c.update(vec![load("a", 100), load("b", 14), load("c", 19)]);
         assert!(c.towers.iter().any(|t| t.gone && t.load.key == "b"));
+    }
+
+    #[test]
+    fn the_tour_ends_when_one_goes_somewhere_else() {
+        let mut c = City::default();
+        c.start_tour(2);
+        c.open(Some("x".into()));
+        assert!(c.tour.is_none(), "it speaks about the whole Mac");
+        assert!(c.back() && c.app.is_none(), "one step back leaves the app");
+        c.start_tour(2);
+        assert!(c.back() && c.tour.is_none());
+    }
+
+    #[test]
+    fn old_traffic_is_forgotten() {
+        let mut c = City { flow: 5000.0, flow_at: Some(Instant::now()), ..City::default() };
+        c.send(Vec::new(), 1.0);
+        assert_eq!(c.flow, 5000.0, "the next second may still come");
+        c.flow_at = Instant::now().checked_sub(Duration::from_secs(3));
+        c.send(Vec::new(), 1.0);
+        assert_eq!(c.flow, 0.0);
     }
 
     #[test]

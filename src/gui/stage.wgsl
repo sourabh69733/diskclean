@@ -98,6 +98,10 @@ fn sky(d: vec3f) -> vec3f {
 
 /// The sky with stars and clouds, for the background only.
 fn full_sky(d: vec3f) -> vec3f {
+    // A dark room: no edge where the floor ends, no clouds.
+    if u.city.w > 0.5 {
+        return u.zenith.rgb * smoothstep(0.0, 0.7, d.y);
+    }
     var c = sky(d);
     // Hills on the horizon.
     let turn = atan2(d.z, d.x) * 3.0;
@@ -173,7 +177,7 @@ fn town_ground(world: vec3f) -> vec4f {
     let w = max(fwidth(p.x) + fwidth(p.y), 1e-4);
     // Meadow.
     let g = fbm(p * 0.7);
-    var c = mix(vec3f(0.055, 0.095, 0.045), vec3f(0.10, 0.14, 0.06), g) * (0.8 + 0.4 * noise(p * 14.0));
+    var c = mix(vec3f(0.040, 0.100, 0.026), vec3f(0.095, 0.155, 0.040), g) * (0.8 + 0.4 * noise(p * 14.0));
     var glow = 0.0;
     let in_town = max(max(abs(p.x) - half_ - 0.31, -p.y - half_ - 0.31), p.y - u.city.z);
     let town = 1.0 - aa(in_town, w);
@@ -285,7 +289,8 @@ fn facade(o: Out) -> Wall {
     // Packed-away memory: shutters down.
     let slats = 0.75 + 0.25 * step(0.5, fract(y * 46.0));
     let shut = mix(vec3f(0.125, 0.125, 0.135), vec3f(0.21, 0.21, 0.225) * mix(slats, 0.87, far), m);
-    r.color = mix(r.color, shut, packed);
+    // They keep some of the app's color.
+    r.color = mix(r.color, mix(shut, wall * mix(0.55, 0.95, m) * slats, 0.45), packed);
     // Ledge between floors, and the edge of the roof.
     r.color *= 1.0 - 0.25 * (1.0 - aa(f.y - 0.05, w.y)) * (1.0 - far);
 
