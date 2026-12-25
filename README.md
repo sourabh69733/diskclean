@@ -173,6 +173,20 @@ memory only if that one is signed to allow it (`get-task-allow`); `install.sh`
 signs the demo that way, and the apps you download normally are not. The program
 pauses when you leave the view and quits a minute later.
 
+## Heat and power by app
+
+The Power view shows how many watts each app takes right now, and how much energy it used
+since diskclean was opened. Almost all of that power ends up as heat. In the City, houses that
+make a lot of heat glow red.
+
+- Your own apps: processor energy as macOS counts it for each process.
+- Graphics: the energy of the graphics chip, shared out by each app's GPU time.
+- Programs of macOS: marked with ≈. macOS keeps their energy private, so it is estimated from
+  their CPU time.
+- Screen, memory and radios belong to no single app. They are in "screen and the rest".
+
+There is no temperature per app: the sensors only feel parts of the chip.
+
 ## Battery, heat and memory blame
 
 ```bash
@@ -322,7 +336,7 @@ Seven views, switch with `1`-`7` or the arrow keys. Press `?` for all keys.
 | 1 Overview | What needs attention (plain-language alerts), CPU per core, memory split (apps, wired, compressed, cached), battery, network, disk, top apps by CPU, memory and energy |
 | 2 Apps | Every process grouped by app: CPU, memory, energy, disk read/write. `Enter` shows its processes |
 | 3 Processes | Single processes with PID and running time |
-| 4 Power | Battery state, power flow in watts, health, charger, Low Power Mode, screen sleep, what keeps the Mac awake, battery use by app |
+| 4 Power | Battery state, power flow in watts, health, charger, Low Power Mode, screen sleep, what keeps the Mac awake, heat and power in watts by app |
 | 5 Network | Download and upload graphs, network use by app |
 | 6 Docker | VM limits and use, running containers, Docker disk use |
 | 7 Disk | Free space, disk activity, watched folder sizes and change since the last report, busiest disk users |
