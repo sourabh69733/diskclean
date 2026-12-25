@@ -69,7 +69,7 @@ impl Sign {
         let f = |what, words, source, how| Fact { what, words, source, how };
         match self {
             Sign::Window => f("Lit window", "Somebody in there is working right now.", "CPU time of each process, twice a second", How::Sampled),
-            Sign::Shutter => f("Closed shutters", "Things nobody used for a while are packed away to save room.", "Compressed and swapped memory, once a minute", How::Sampled),
+            Sign::Shutter => f("Closed shutters", "Things nobody used for a while are packed away to save room.", "Compressed and swapped memory, every 20 seconds", How::Sampled),
             Sign::Walker => f("Walking people", "A program moves in, or goes home. They walk slowly so you can see them; the real ones are much faster.", "Start and quit events from the kernel", How::Event),
             Sign::Truck => f("Truck", "Files are brought from the warehouse, or taken there. Each truck carries the amount written below.", "Bytes that each process read and wrote on disk", How::Counted),
             Sign::Balloon => f("Balloon", "Messages fly to the internet, or arrive from it.", "Bytes that each process sent and got, from nettop, every second", How::Counted),

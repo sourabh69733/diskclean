@@ -10,11 +10,8 @@ extern "C" {
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut std::ffi::c_void, size: i32) -> i32;
     #[cfg(feature = "gui")]
     fn proc_pidpath(pid: i32, buffer: *mut u8, size: u32) -> i32;
-    #[cfg(feature = "gui")]
     fn proc_listallpids(buffer: *mut u32, size: i32) -> i32;
-    #[cfg(feature = "gui")]
     fn mach_timebase_info(out: *mut u32) -> i32;
-    #[cfg(feature = "gui")]
     fn clock_gettime_nsec_np(clock: i32) -> u64;
 }
 
@@ -67,7 +64,6 @@ pub fn footprint(pid: u32) -> Option<u64> {
 
 /// CPU time a process has used so far, and when it started (both in kernel
 /// clock ticks). None for processes of other users.
-#[cfg(feature = "gui")]
 pub fn cpu_ticks(pid: u32) -> Option<(u64, u64)> {
     let mut buf = [0u64; 12];
     // SAFETY: flavor 0 writes one rusage_info_v0 (96 bytes) into a 96-byte buffer.
@@ -94,7 +90,6 @@ pub fn uptime() -> f64 {
 }
 
 /// Nanoseconds in one kernel clock tick.
-#[cfg(feature = "gui")]
 pub fn tick_ns() -> f64 {
     let mut t = [0u32; 2];
     // SAFETY: the kernel writes two u32 (numerator, denominator).
@@ -126,7 +121,6 @@ pub fn path_of(pid: u32) -> Option<String> {
 }
 
 /// Every running process.
-#[cfg(feature = "gui")]
 pub fn pids() -> Vec<u32> {
     let mut v = vec![0u32; 4096];
     loop {
@@ -139,6 +133,109 @@ pub fn pids() -> Vec<u32> {
         // Full: there may be more.
         v = vec![0; v.len() * 2];
     }
+}
+
+/// What the kernel wrote down about a process.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Books {
+    /// Seconds of CPU so far.
+    pub cpu: f64,
+    /// Bytes of memory that are compressed or swapped out.
+    pub packed: u64,
+}
+
+/// The kernel's ledger of every process, also those of other users, in about
+/// a millisecond for all. `top` and `ps` have to be started for the same
+/// numbers. Not a documented call: empty when this macOS does not have it.
+pub fn books() -> std::collections::HashMap<u32, Books> {
+    use std::ffi::{c_char, c_void};
+    type Ask = unsafe extern "C" fn(i32, *mut c_void, *mut c_void, *mut c_void) -> i32;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Title {
+        name: [u8; 32],
+        _group: [u8; 32],
+        _units: [u8; 32],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Entry {
+        balance: i64,
+        _credit: i64,
+        _debit: i64,
+        _limit: [u64; 3],
+    }
+    const ENTRY_INFO: i32 = 1;
+    const TEMPLATE_INFO: i32 = 2;
+    const MOST: usize = 256;
+    extern "C" {
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    // The call, the places of the two entries, which differ between versions,
+    // and seconds per unit of CPU time.
+    static HOW: std::sync::OnceLock<Option<(Ask, usize, usize, f64)>> = std::sync::OnceLock::new();
+    let how = HOW.get_or_init(|| {
+        // SAFETY: -2 is RTLD_DEFAULT; the name ends with a zero.
+        let f = unsafe { dlsym(-2isize as *mut _, c"ledger".as_ptr()) };
+        if f.is_null() {
+            return None;
+        }
+        // SAFETY: the system call takes a command and three pointers.
+        let ask = unsafe { std::mem::transmute::<*mut c_void, Ask>(f) };
+        let mut t = vec![Title { name: [0; 32], _group: [0; 32], _units: [0; 32] }; MOST];
+        let mut n = MOST as i64;
+        // SAFETY: the kernel writes at most `n` titles, and how many into `n`.
+        if unsafe { ask(TEMPLATE_INFO, t.as_mut_ptr().cast(), (&raw mut n).cast(), std::ptr::null_mut()) } != 0 {
+            return None;
+        }
+        let at = |name: &[u8]| t.iter().take(n.max(0) as usize).position(|t| t.name.split(|c| *c == 0).next() == Some(name));
+        let (cpu, packed) = (at(b"cpu_time")?, at(b"internal_compressed")?);
+        // It says nanoseconds, but on Apple silicon it counts clock ticks. Our
+        // own process tells which: we know its time.
+        let mut e = [Entry::default(); MOST];
+        let mut n = MOST as i64;
+        // SAFETY: as below.
+        if unsafe { ask(ENTRY_INFO, std::process::id() as usize as *mut _, e.as_mut_ptr().cast(), (&raw mut n).cast()) } != 0 {
+            return None;
+        }
+        // SAFETY: reads a clock: the CPU time of this process (12).
+        let real = unsafe { clock_gettime_nsec_np(12) } as f64;
+        let off = |unit: f64| (e[cpu].balance.max(1) as f64 * unit / real.max(1.0)).ln().abs();
+        let unit = if off(tick_ns()) < off(1.0) { tick_ns() } else { 1.0 };
+        Some((ask, cpu, packed, unit / 1e9))
+    });
+    let Some((ask, cpu, packed, unit)) = *how else { return Default::default() };
+    let mut e = [Entry::default(); MOST];
+    pids()
+        .into_iter()
+        .filter_map(|pid| {
+            let mut n = MOST as i64;
+            // SAFETY: the pid goes in place of a pointer; the kernel writes at
+            // most `n` entries, and how many into `n`.
+            let r = unsafe { ask(ENTRY_INFO, pid as usize as *mut _, e.as_mut_ptr().cast(), (&raw mut n).cast()) };
+            // The books leave out some time inside the kernel, up to a tenth.
+            // For our own user's processes there is an exact number.
+            (r == 0 && n > cpu.max(packed) as i64).then(|| {
+                let cpu = cpu_ticks(pid).map_or(e[cpu].balance.max(0) as f64 * unit, |t| t.0 as f64 * tick_ns() / 1e9);
+                (pid, Books { cpu, packed: e[packed].balance.max(0) as u64 })
+            })
+        })
+        .collect()
+}
+
+/// The folder a process works in. None for processes of other users.
+#[cfg(feature = "gui")]
+pub fn folder_of(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    const PROC_PIDVNODEPATHINFO: i32 = 9;
+    // Twice (folder, root): 152 bytes about the file, then 1024 of its path.
+    let mut b = [0u8; 2352];
+    // SAFETY: the kernel writes at most the given number of bytes.
+    if unsafe { proc_pidinfo(pid as i32, PROC_PIDVNODEPATHINFO, 0, b.as_mut_ptr().cast(), b.len() as i32) } != b.len() as i32 {
+        return None;
+    }
+    let path = b[152..1176].split(|c| *c == 0).next().filter(|p| !p.is_empty())?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
 }
 
 /// The process macOS holds responsible for this one: Safari for the pages it

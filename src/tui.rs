@@ -174,7 +174,6 @@ fn set_tab(ui: &mut Ui, t: usize) {
         }
     }
     ui.mon.wants.net.store(t == 4, Relaxed);
-    ui.mon.wants.energy_fast.store(t == 3, Relaxed);
     if t == 6 {
         monitor::want_spots(&ui.mon);
     }

@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const EVERY: Duration = Duration::from_millis(500);
-/// macOS gives other users' processes only through `ps`, which costs more.
+/// Other users' processes come from another source: `sys::books`, or `ps`,
+/// which costs more.
 const PS_EVERY: Duration = Duration::from_secs(2);
 const FORGET: Duration = Duration::from_secs(3);
 
@@ -115,7 +116,8 @@ impl Live {
 fn watch(state: &Mutex<State>, ctx: &egui::Context) {
     let tick = sys::tick_ns() / 1e9;
     let own = |pids: &[u32]| -> Seen { pids.iter().filter_map(|p| sys::cpu_ticks(*p).map(|(c, s)| (*p, (c as f64 * tick, s)))).collect() };
-    let ps = || sys::run("ps", &["-axo", "pid=,time="], Duration::from_secs(5)).map(|o| parse_ps(&o));
+    // Processes of other users: from the kernel's books, or else from `ps`.
+    let ps = || Some(sys::books().into_iter().map(|(p, b)| (p, (b.cpu, 0))).collect()).filter(|m: &Seen| !m.is_empty()).or_else(|| sys::run("ps", &["-axo", "pid=,time="], Duration::from_secs(5)).map(|o| parse_ps(&o)));
     let (mut last, mut at) = (own(&sys::pids()), Instant::now());
     let (mut ps_last, mut ps_at) = (ps().unwrap_or_default(), Instant::now());
     let mut others: HashMap<u32, Level> = HashMap::new();

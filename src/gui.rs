@@ -574,7 +574,6 @@ impl Gui {
             };
         }
         self.mon.wants.net.store(v == View::Network, Relaxed);
-        self.mon.wants.energy_fast.store(v == View::Power, Relaxed);
         if v == View::Disk {
             monitor::want_spots(&self.mon);
         }

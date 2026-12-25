@@ -29,7 +29,7 @@ pub struct Proc {
     /// Bytes per second read from and written to disk.
     pub read: u64,
     pub write: u64,
-    /// Energy impact as `top -o power` reports it (same scale as Activity Monitor).
+    /// Energy impact as `top -o power` reports it.
     pub energy: f32,
     /// Network bytes per second (only while the network view is open).
     pub net_in: u64,
@@ -142,7 +142,6 @@ pub struct Slow {
     pub spots_at: Option<i64>,
     pub spots_scanning: bool,
     pub last_report: Option<i64>,
-    pub energy_at: Option<Instant>,
     pub docker_info_at: Option<Instant>,
     pub docker_df_at: Option<Instant>,
 }
@@ -193,8 +192,6 @@ pub struct Wants {
     pub net: AtomicBool,
     pub rescan: AtomicBool,
     pub stop: AtomicBool,
-    /// Energy every 10 s instead of every 30 s (while the power view is open).
-    pub energy_fast: AtomicBool,
     /// Window hidden or minimized: collect nothing.
     pub idle: AtomicBool,
 }
@@ -491,16 +488,9 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
         s.power = p;
         s.disk = d;
     });
-    // `top -l 2` costs about 0.8 s of CPU: every 30 s, or 10 s while the power view is open.
-    every(slow, wants, Duration::from_secs(10), false, |s, w| {
-        let due = s.lock().unwrap().energy_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(29));
-        if !due && !w.energy_fast.load(Relaxed) {
-            return;
-        }
+    every(slow, wants, Duration::from_secs(10), false, |s, _| {
         let e = energy();
-        let mut s = s.lock().unwrap();
-        s.energy = e;
-        s.energy_at = Some(Instant::now());
+        s.lock().unwrap().energy = e;
     });
     // `nettop` is the costliest source: only run it while the network view is open.
     every(slow, wants, Duration::from_secs(4), false, |s, w| {
@@ -651,8 +641,30 @@ fn parse_battery(out: &str) -> Option<Battery> {
     })
 }
 
-/// Energy impact per pid from `top`, which can see every user's processes.
+/// Energy impact per pid, for every user's processes. `top` shows the CPU use
+/// under this name (compared on macOS 27, Apple silicon). We take it from the
+/// kernel, since `top` works 0.8 s for it.
 fn energy() -> HashMap<u32, f32> {
+    let (a, t) = (sys::books(), Instant::now());
+    if a.is_empty() {
+        return top_power();
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let (b, secs) = (sys::books(), t.elapsed().as_secs_f64());
+    cpu_between(&a, &b, secs)
+}
+
+/// Percent of a core each process used between two looks.
+fn cpu_between(a: &HashMap<u32, sys::Books>, b: &HashMap<u32, sys::Books>, secs: f64) -> HashMap<u32, f32> {
+    b.iter()
+        .filter_map(|(pid, now)| {
+            let used = ((now.cpu - a.get(pid)?.cpu) / secs * 100.0) as f32;
+            (used >= 0.05).then_some((*pid, used))
+        })
+        .collect()
+}
+
+fn top_power() -> HashMap<u32, f32> {
     sys::run("top", &["-l", "2", "-s", "1", "-n", "40", "-o", "power", "-stats", "pid,power"], Duration::from_secs(10))
         .map_or_else(HashMap::new, |o| parse_top_power(&o))
 }
@@ -680,6 +692,10 @@ fn parse_top_power(out: &str) -> HashMap<u32, f32> {
 /// Compressed (or swapped out) memory per pid, for every user's processes.
 #[cfg(feature = "gui")]
 pub fn compressed() -> HashMap<u32, u64> {
+    let books = sys::books();
+    if !books.is_empty() {
+        return books.into_iter().map(|(pid, b)| (pid, b.packed)).collect();
+    }
     sys::run("top", &["-l", "1", "-stats", "pid,cmprs"], Duration::from_secs(10)).map_or_else(HashMap::new, |o| parse_top_compressed(&o))
 }
 
@@ -1104,6 +1120,32 @@ mod tests {
         assert_eq!(b.adapter_w, Some(35));
         assert_eq!(b.adapter, "35W USB-C Power Adapter");
         assert!(parse_battery("no battery here").is_none(), "desktop Macs have none");
+    }
+
+    #[test]
+    fn energy_is_the_cpu_use_between_two_looks() {
+        let b = |cpu: f64| sys::Books { cpu, packed: 0 };
+        let m = cpu_between(&[(1, b(2.0)), (2, b(5.0)), (3, b(9.0))].into(), &[(1, b(3.0)), (2, b(5.0)), (3, b(1.0)), (4, b(7.0))].into(), 2.0);
+        assert_eq!(m, [(1, 50.0)].into(), "idle, reused and new ones have none");
+    }
+
+    #[test]
+    fn the_kernel_has_books_on_every_process() {
+        // One that works for a while, so that units and rounding do not hide.
+        let mut kid = std::process::Command::new("/bin/sh").args(["-c", "while :; do :; done"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let ps = |pid: u32| -> f64 {
+            let t = sys::run("ps", &["-o", "time=", "-p", &pid.to_string()], Duration::from_secs(5)).unwrap();
+            t.trim().split(':').fold(0.0, |s, x| s * 60.0 + x.parse::<f64>().unwrap())
+        };
+        let (from, books, to) = (ps(kid.id()), sys::books(), ps(kid.id()));
+        let _ = kid.kill();
+        let _ = kid.wait();
+        // A process of root, which only the books know.
+        let (root, all) = (books[&1].cpu, ps(1));
+        assert!(all < 1.0 || (root > all * 0.7 && root < all * 1.1), "{root} s, ps says {all} s");
+        let got = books[&kid.id()].cpu;
+        assert!(from > 0.1 && got > from - 0.02 && got < to + 0.02, "{got} s, ps says {from} to {to} s");
     }
 
     #[test]
