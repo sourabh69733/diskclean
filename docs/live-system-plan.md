@@ -347,9 +347,12 @@ now costs about 9% and Pointers about 12%.
 
 - City 10.6%, Overview 4.3%, WindowServer about 3%, with the display on. This was the first
   3D version, before the link lights, signs and tour.
-- 0.16.0 has only been measured with the display asleep, when macOS draws less: City 3.2%,
-  inside a process 3.8%, machine 2.4%, journey 1.9%. These are not the cost in normal use.
-  The budget above still has to be checked with the display on.
+- 0.16.1 on a busy Mac (load about 10), with the display asleep: City 11.1%, inside a process
+  10.9%, machine 7.5%, journey 7.8%, Overview 4.3%. The budget above still has to be checked
+  with the display on.
+- Memory of the open City: 91 to 95 MB, and it did not grow in a minute.
+- `top` works about a second each time it is asked for compressed memory. City now asks once a
+  minute, not every 20 s.
 - `nettop` first took more than a whole core, because it had no terminal to read keys from. With
   one it costs about 1.5%. It ends when the app quits or is killed; a test checks that.
 

@@ -1381,11 +1381,12 @@ impl Gui {
         }
     }
 
-    /// Background reads for the open city: compressed memory every 20 s, and
+    /// Background reads for the open city: compressed memory once a minute
+    /// (`top` works a whole second for it, and it changes slowly), and
     /// the app's folders once per visit.
     fn city_collect(&mut self, ctx: &egui::Context, live: bool) {
         let c = &mut self.city;
-        if live && c.dark_at.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) && !c.dark_busy.swap(true, Relaxed) {
+        if live && c.dark_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) && !c.dark_busy.swap(true, Relaxed) {
             c.dark_at = Some(Instant::now());
             let (sh, busy) = (Arc::clone(&c.shared), Arc::clone(&c.dark_busy));
             std::thread::spawn(move || {
