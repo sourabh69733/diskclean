@@ -357,6 +357,11 @@ now costs about 9% and Pointers about 12%.
   `nettop` 1.1%), 10.3% after (7.2%, 2.2%, 0.9%).
 - The other views of 0.16.2, measured the same way for 22 s, tools included: inside a process
   5.5%, machine 3.8%, journey 3.3%, Overview 3.2%, Power 3.0%.
+- 0.17.0 with the display on, tools included, a busy evening on battery: City 14 to 21%,
+  machine 12%, inside a process 10%, journey 8%, Overview 6%, Power 5%. Memory of the open
+  City: 370 MB, most of it for drawing; 290 MB since the buffers that live for one picture no
+  longer take any. It does not grow in a minute.
+- Watts per app cost about 0.7% of a core: every 5 s one `ioreg` for the GPU time.
 - `nettop` first took more than a whole core, because it had no terminal to read keys from. With
   one it costs about 1.5%. It ends when the app quits or is killed; a test checks that.
 
