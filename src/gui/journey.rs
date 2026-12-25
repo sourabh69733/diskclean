@@ -330,6 +330,8 @@ pub(super) struct Journey {
     noted: bool,
     hz: u32,
     camera: Camera,
+    /// Where the places look: at the camera, but not after the mouse.
+    face: f32,
     /// Step the camera went to.
     seen: Option<usize>,
     time: f32,
@@ -354,6 +356,7 @@ impl Journey {
             noted: false,
             hz,
             camera: Camera::new(from, sets::HOME, 3.0, 40.0, 8.0),
+            face: sets::HOME.yaw,
             seen: None,
             time: 0.0,
             frame: None,
@@ -434,6 +437,9 @@ impl Journey {
             self.camera.goal = at.map_or(sets::HOME, |i| sets::eye(i, steps.len()));
         }
         let mut moving = self.camera.glide(dt);
+        let to = at.map_or(sets::HOME, |i| sets::eye(i, steps.len())).yaw;
+        self.face = if stage::still() || (to - self.face).abs() < 0.001 { to } else { self.face + (to - self.face) * (1.0 - (-dt * 5.0).exp()) };
+        moving |= self.face != to;
 
         let size = vec2(ui.available_width(), (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(420.0));
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
@@ -454,7 +460,7 @@ impl Journey {
             })
             .collect();
         let go = now.map(|(i, k)| (i, if self.held.is_some() { 1.0 } else { (k * STEP / 0.9).min(1.0) }));
-        stage::show(&p, rect, sets::scene(self.camera, steps, &on, go, self.time));
+        stage::show(&p, rect, sets::scene(self.camera, steps, &on, go, self.face, self.time));
         if timed {
             p.add(egui_wgpu::Callback::new_paint_callback(rect, Finish { press: Arc::clone(&self.press), ctx: ctx.clone(), once: AtomicBool::new(false) }));
         }

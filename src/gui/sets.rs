@@ -28,6 +28,8 @@ pub(super) enum Set {
 
 /// Distance of the places from the middle of the table.
 const RING: f32 = 5.7;
+/// How far one stands to the side of a place.
+const SIDE: f32 = 0.20;
 pub(super) const HOME: Eye = Eye { target: [0.0, -1.1, 0.0], yaw: 0.25, pitch: 0.50, dist: 25.0 };
 
 fn angle(i: usize, of: usize) -> f32 {
@@ -42,7 +44,7 @@ pub(super) fn spot(i: usize, of: usize) -> [f32; 2] {
 /// Where to look at place `i` from.
 pub(super) fn eye(i: usize, of: usize) -> Eye {
     let (s, c) = angle(i, of).sin_cos();
-    Eye { target: [s * (RING - 0.2), -0.10, c * (RING - 0.2)], yaw: angle(i, of) + 0.20, pitch: 0.25, dist: 9.0 }
+    Eye { target: [s * (RING - 0.2), -0.10, c * (RING - 0.2)], yaw: angle(i, of) + SIDE, pitch: 0.25, dist: 9.0 }
 }
 
 fn light() -> Look {
@@ -446,7 +448,8 @@ impl Place<'_> {
 
 /// The table with all places. `go`: the place the message is on its way to,
 /// and how far it came.
-pub(super) fn scene(camera: Camera, steps: &[Step], on: &[f32], go: Option<(usize, f32)>, time: f32) -> Scene {
+/// `face`: the direction all places turn their front to, as a camera's yaw.
+pub(super) fn scene(camera: Camera, steps: &[Step], on: &[f32], go: Option<(usize, f32)>, face: f32, time: f32) -> Scene {
     let mut s = Scene::new(light(), camera);
     s.time = time;
     s.indoor = true;
@@ -503,7 +506,7 @@ pub(super) fn scene(camera: Camera, steps: &[Step], on: &[f32], go: Option<(usiz
             s.add(Shape::Funnel, Thing::new(Kind::Beam, [at[0], 0.2, at[1]], [4.6, 6.0, 4.6], [1.0, 0.85, 0.6]).glow(0.10));
             s.add(Shape::Box, Thing::new(Kind::Spot, [at[0], 0.185, at[1]], [5.0, 0.002, 5.0], [1.0, 0.85, 0.6]).glow(0.45));
         }
-        Place { s: &mut s, at, turn: angle(i, n), on: on[i], time, awake: mine }.draw(st.set);
+        Place { s: &mut s, at, turn: face - SIDE, on: on[i], time, awake: mine }.draw(st.set);
     }
     if let Some((i, t)) = go.filter(|g| g.1 < 1.0 && g.0 > 0) {
         for k in 0..9 {
@@ -552,7 +555,7 @@ mod tests {
                 }
                 camera.now = if i == n { HOME } else { eye(i, n) };
                 let on: Vec<f32> = (0..n).map(|k| if k < i { 1.0 } else if k == i { 0.6 } else { 0.0 }).collect();
-                let s = scene(camera, steps, &on, (i < n).then_some((i, 1.0)), 2.2);
+                let s = scene(camera, steps, &on, (i < n).then_some((i, 1.0)), camera.now.yaw, 2.2);
                 let Some((px, ms)) = stage::tests::picture(&s, 700, 520) else { return };
                 stage::tests::save(&format!("tale-{tale:?}-{i}"), &px, 700, 520);
                 assert!(px.chunks(4).filter(|p| p[0] > 120).count() > 3000, "{tale:?} {i}");
