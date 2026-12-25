@@ -351,8 +351,12 @@ now costs about 9% and Pointers about 12%.
   10.9%, machine 7.5%, journey 7.8%, Overview 4.3%. The budget above still has to be checked
   with the display on.
 - Memory of the open City: 91 to 95 MB, and it did not grow in a minute.
-- `top` works about a second each time it is asked for compressed memory. City now asks once a
-  minute, not every 20 s.
+- 0.16.2 no longer starts `top`. Compressed memory and the CPU time of system processes come
+  from the kernel's own books (`sys::books`), about 1 ms for all processes. City for a minute,
+  display asleep, everything it starts included: 14.6% of a core before (app 7.6%, tools 5.9%,
+  `nettop` 1.1%), 10.3% after (7.2%, 2.2%, 0.9%).
+- The other views of 0.16.2, measured the same way for 22 s, tools included: inside a process
+  5.5%, machine 3.8%, journey 3.3%, Overview 3.2%, Power 3.0%.
 - `nettop` first took more than a whole core, because it had no terminal to read keys from. With
   one it costs about 1.5%. It ends when the app quits or is killed; a test checks that.
 
