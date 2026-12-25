@@ -380,6 +380,12 @@ mod tests {
         let mut w = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         let mut b = vec![0u8; 1 << 20];
         f.read_exact(&mut b).unwrap();
+        extern "C" {
+            fn clock_gettime_nsec_np(clock: i32) -> u64;
+        }
+        // SAFETY: reads a clock: the CPU time of this thread (16).
+        let spent = || unsafe { clock_gettime_nsec_np(16) } as f32;
+        let (from, wall) = (spent(), Instant::now());
         let first = look(me, &Look::default());
         f.read_exact(&mut b).unwrap();
         // Some work for this thread, so that it shows.
@@ -388,6 +394,8 @@ mod tests {
             std::hint::black_box(b.iter().map(|x| *x as u64).sum::<u64>());
         }
         let second = look(me, &first);
+        // What macOS says this thread got: on a busy Mac far less than a core.
+        let got = (spent() - from) / wall.elapsed().as_nanos() as f32;
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let find = |l: &Look, writes: bool| l.files.iter().find(|f| f.path.ends_with(&name) && f.writes == writes).cloned().unwrap();
         assert_eq!(find(&first, false).doing, Doing::Open, "one look cannot tell");
@@ -398,7 +406,7 @@ mod tests {
         assert_eq!(find(&look(me, &second), true).doing, Doing::Writing);
         std::fs::remove_file(&path).unwrap();
         let busy = second.threads.iter().map(|t| t.cpu).fold(0.0, f32::max);
-        assert!(busy > 0.4 && busy < 1.5, "{busy}");
+        assert!(got > 0.02 && second.threads.iter().any(|t| (t.cpu / got - 1.0).abs() < 0.35), "{got} of a core, busiest {busy}");
     }
 
     #[test]
