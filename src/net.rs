@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const FORGET: Duration = Duration::from_secs(3);
+const RETRY: Duration = Duration::from_secs(10);
 
 extern "C" {
     fn openpty(master: *mut i32, slave: *mut i32, name: *mut i8, termios: *const u8, size: *const u8) -> i32;
@@ -33,6 +34,8 @@ struct State {
     news: Vec<Bytes>,
     asked: Option<Instant>,
     running: bool,
+    /// `nettop` gave up by itself: not again before this.
+    again: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -46,7 +49,7 @@ impl Feed {
     pub fn take(&self, ctx: &egui::Context) -> Vec<Bytes> {
         let mut s = self.state.lock().unwrap();
         s.asked = Some(Instant::now());
-        if !s.running {
+        if !s.running && s.again.is_none_or(|t| t <= Instant::now()) {
             s.running = true;
             s.news.clear();
             let (state, ctx) = (Arc::clone(&self.state), ctx.clone());
@@ -62,7 +65,11 @@ impl Feed {
                     }
                     true
                 });
-                state.lock().unwrap().running = false;
+                let mut s = state.lock().unwrap();
+                s.running = false;
+                // Still wanted, so it ended by itself. Without a pause we
+                // would start it on every frame.
+                s.again = s.asked.filter(|t| t.elapsed() <= FORGET).map(|_| Instant::now() + RETRY);
             });
         }
         std::mem::take(&mut s.news)
