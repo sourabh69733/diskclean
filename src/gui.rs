@@ -39,6 +39,8 @@ const MUTED: Color32 = Color32::from_rgb(130, 136, 150);
 const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
 const YELLOW: Color32 = Color32::from_rgb(235, 190, 70);
 const RED: Color32 = Color32::from_rgb(235, 90, 90);
+/// Heat.
+const WARM: Color32 = Color32::from_rgb(245, 140, 60);
 const BLUE: Color32 = Color32::from_rgb(100, 150, 245);
 const PURPLE: Color32 = Color32::from_rgb(190, 120, 235);
 
@@ -283,6 +285,14 @@ fn heat(p: f64) -> Color32 {
     match view::heat(p) {
         Heat::High => RED,
         Heat::Mid => YELLOW,
+        Heat::Low => GREEN,
+    }
+}
+
+fn warm(watts: f32) -> Color32 {
+    match view::warm(watts) {
+        Heat::High => RED,
+        Heat::Mid => WARM,
         Heat::Low => GREEN,
     }
 }
@@ -756,16 +766,16 @@ impl Gui {
         let apps = s.apps.clone();
         let mut go: Option<String> = None;
         ui.columns(3, |c| {
-            for (i, (title, key)) in [("TOP CPU", Sort::Cpu), ("TOP MEMORY", Sort::Mem), ("TOP ENERGY", Sort::Energy)].into_iter().enumerate() {
+            for (i, (title, key)) in [("TOP CPU", Sort::Cpu), ("TOP MEMORY", Sort::Mem), ("TOP HEAT", Sort::Energy)].into_iter().enumerate() {
                 card(&mut c[i], title, |ui| {
                     let list = view::sorted(&apps, key, "");
                     let max = list.first().map_or(1.0, |a| a.key(key)).max(0.001);
-                    for a in list.iter().filter(|a| a.key(key) > 0.0).take(8) {
+                    for a in list.iter().filter(|a| a.key(key) > if key == Sort::Energy { 0.005 } else { 0.0 }).take(8) {
                         let v = a.key(key);
                         let txt = match key {
                             Sort::Cpu => format!("{v:.0}%"),
                             Sort::Mem => gb(a.mem),
-                            _ => format!("{v:.1}"),
+                            _ => monitor::watts(a.power).unwrap_or_default(),
                         };
                         ui.horizontal(|ui| {
                             if ui.add(egui::Label::new(&a.name).truncate().sense(egui::Sense::click())).on_hover_text("Show its processes").clicked() {
@@ -775,7 +785,7 @@ impl Gui {
                                 ui.label(RichText::new(txt).strong());
                             });
                         });
-                        meter(ui, v / max, [ACCENT, PURPLE, YELLOW][i], 4.0);
+                        meter(ui, v / max, [ACCENT, PURPLE, WARM][i], 4.0);
                     }
                 });
             }
@@ -1070,7 +1080,7 @@ impl Gui {
                 .columns(Column::exact(80.0), 6)
                 .column(Column::exact(60.0))
                 .header(24.0, |mut h| {
-                    for (l, s) in [("App", Sort::Name), ("Procs", Sort::Count), ("CPU %", Sort::Cpu), ("Memory", Sort::Mem), ("Energy", Sort::Energy), ("Read", Sort::Read), ("Write", Sort::Write)] {
+                    for (l, s) in [("App", Sort::Name), ("Procs", Sort::Count), ("CPU %", Sort::Cpu), ("Memory", Sort::Mem), ("Power", Sort::Energy), ("Read", Sort::Read), ("Write", Sort::Write)] {
                         h.col(|ui| self.sort_header(ui, l, s));
                     }
                     h.col(|_| {});
@@ -1094,7 +1104,7 @@ impl Gui {
                             ui.label(RichText::new(size(a.mem)).color(heat(a.mem as f64 * 400.0 / total_mem)));
                         });
                         r.col(|ui| {
-                            ui.label(if a.energy > 0.0 { format!("{:.1}", a.energy) } else { "·".into() });
+                            ui.label(RichText::new(monitor::watts(a.power).unwrap_or("·".into())).color(warm(a.power.all())));
                         });
                         r.col(|ui| {
                             ui.label(rate(a.read));
@@ -1166,7 +1176,7 @@ impl Gui {
                     h.col(|ui| {
                         ui.label(RichText::new("App").strong().color(MUTED));
                     });
-                    for (l, s) in [("CPU %", Sort::Cpu), ("Memory", Sort::Mem), ("Energy", Sort::Energy), ("Read", Sort::Read), ("Write", Sort::Write)] {
+                    for (l, s) in [("CPU %", Sort::Cpu), ("Memory", Sort::Mem), ("Power", Sort::Energy), ("Read", Sort::Read), ("Write", Sort::Write)] {
                         h.col(|ui| self.sort_header(ui, l, s));
                     }
                     h.col(|ui| {
@@ -1190,7 +1200,7 @@ impl Gui {
                             ui.label(size(p.mem));
                         });
                         r.col(|ui| {
-                            ui.label(if p.energy > 0.0 { format!("{:.1}", p.energy) } else { "·".into() });
+                            ui.label(RichText::new(monitor::watts(p.power).unwrap_or("·".into())).color(warm(p.power.all())));
                         });
                         r.col(|ui| {
                             ui.label(rate(p.read));
@@ -1301,21 +1311,51 @@ impl Gui {
                     });
                 }
             });
-            card(&mut c[1], "BATTERY USE BY APP (energy impact, updates every 10 s)", |ui| {
-                let list: Vec<&App> = apps.iter().filter(|a| a.energy > 0.0).take(25).collect();
-                let total: f32 = list.iter().map(|a| a.energy).sum::<f32>().max(0.1);
+            let list: Vec<&App> = apps.iter().filter(|a| a.power.all() >= 0.005).collect();
+            let sum = |f: fn(&App) -> f32| apps.iter().map(f).sum::<f32>();
+            let (cpu, gpu) = (sum(|a| a.power.cpu), sum(|a| a.power.gpu));
+            card(&mut c[1], "POWER USE NOW", |ui| {
+                let load = slow.battery.as_ref().and_then(|b| b.load).map(|w| w as f32);
+                // The Mac's own meter moves slower than ours.
+                let all = load.unwrap_or(0.0).max(cpu + gpu);
+                let rest = all - cpu - gpu;
+                ui.label(RichText::new(if load.is_some() { format!("{all:.1} W") } else { format!("{all:.1} W by apps") }).size(28.0).color(YELLOW));
+                let mw = |w: f32| (w * 1000.0) as u64;
+                stacked(ui, &[(mw(cpu), WARM), (mw(gpu), PURPLE), (mw(rest), Color32::from_rgb(92, 100, 122))], mw(all).max(1), 10.0);
+                ui.horizontal_wrapped(|ui| {
+                    swatch(ui, WARM, format!("processor {cpu:.1} W"));
+                    swatch(ui, PURPLE, format!("graphics {gpu:.1} W"));
+                    if load.is_some() {
+                        swatch(ui, Color32::from_rgb(92, 100, 122), format!("screen and the rest {rest:.1} W"));
+                    }
+                });
+                muted(ui, "Almost all power ends up as heat.");
+            });
+            c[1].add_space(10.0);
+            card(&mut c[1], "HEAT BY APP", |ui| {
+                muted(ui, format!("Now, and in total since diskclean opened {} ago. ≈ is an estimate.", dur(self.mon.opened.elapsed().as_secs())));
+                ui.add_space(4.0);
                 if list.is_empty() {
                     muted(ui, "Measuring…");
                 }
-                for a in list {
-                    ui.horizontal(|ui| {
+                let most = list.first().map_or(1.0, |a| a.power.all());
+                for a in list.iter().take(25) {
+                    let w = a.power;
+                    let r = ui.horizontal(|ui| {
                         ui.add(egui::Label::new(&a.name).truncate());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{:.1}", a.energy)).strong().color(heat(a.energy as f64)));
-                            muted(ui, format!("{:.0}% of total", a.energy / total * 100.0));
+                            ui.label(RichText::new(monitor::watts(w).unwrap_or_default()).strong().color(warm(w.all())));
+                            muted(ui, format!("{} · {:.0}%", view::energy(a.used), w.all() / (cpu + gpu).max(0.001) * 100.0));
                         });
                     });
-                    meter(ui, (a.energy / total) as f64, YELLOW, 4.0);
+                    r.response.on_hover_text(format!(
+                        "Processor {:.2} W{}\nGraphics {:.2} W, by its GPU time\n{:.0}% of what all apps take",
+                        w.cpu,
+                        if w.guess > 0.0 { format!(" ({:.2} W of it estimated)", w.guess) } else { String::new() },
+                        w.gpu,
+                        w.all() / (cpu + gpu).max(0.001) * 100.0
+                    ));
+                    meter(ui, (w.all() / most) as f64, warm(w.all()), 4.0);
                 }
             });
         });

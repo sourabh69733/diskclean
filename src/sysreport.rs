@@ -77,8 +77,8 @@ pub fn run(raw: &[String]) -> Result<(), String> {
             b.cycles,
             b.adapter_w.map(|w| format!(", {w} W charger")).unwrap_or_default()
         );
-        println!("    {}", dim("energy impact by app:"));
-        top(&s.apps, n, |a| a.energy as f64, |a| format!("{:.1}", a.energy));
+        println!("    {}", dim("power by app (≈ is an estimate):"));
+        top(&s.apps, n, |a| a.power.all() as f64, |a| monitor::watts(a.power).unwrap_or_default());
     }
 
     println!("\n{}  in {}/s, out {}/s", bold("Network"), size(s.net_in), size(s.net_out));

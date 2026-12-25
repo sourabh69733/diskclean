@@ -381,7 +381,7 @@ impl Room {
             lines.push((j.into(), 13.0, TEXT));
         }
         lines.push((format!("Started by {by} {} ago", dur(proc.runtime)), 12.5, TEXT));
-        lines.push((format!("{awake} of {threads} threads work right now, {:.0}% of a core", proc.cpu), 12.5, TEXT));
+        lines.push((format!("{awake} of {threads} threads work right now, {:.0}% of a core{}", proc.cpu, crate::monitor::watts(proc.power).map_or(String::new(), |w| format!(", {w} of heat"))), 12.5, TEXT));
         lines.push((format!("{} of memory, one tile = {}", size(proc.mem), size(unit)), 12.5, TEXT));
         let move_ = match (reads, writes) {
             (0, 0) => "none moving".to_string(),

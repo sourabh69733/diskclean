@@ -19,6 +19,7 @@ const MEMORY: (&str, &str) = ("PMP", "DCS BW");
 const SCREEN: (&str, &str) = ("DCP", "display stats");
 const SSD: (&str, &str) = ("ANS2", "BW Monitor");
 const KNOCKS: (&str, &str) = ("Interrupt Statistics (by index)", "");
+const ENERGY: (&str, &str) = ("Energy Model", "");
 
 type Cf = *const c_void;
 
@@ -321,21 +322,20 @@ fn steps(ioreg: &str, key: &str) -> Vec<f32> {
 }
 
 /// An open subscription to the counters. Stays in the thread that made it.
-struct Chip {
+/// Reads some groups of counters, always as the change since the last look.
+struct Tap {
     lib: Lib,
     subscription: Cf,
     channels: Owned,
     key: Owned,
     last: (Owned, Instant),
-    speeds: Speeds,
-    per_sec: f64,
 }
 
-impl Chip {
-    fn open() -> Option<Chip> {
+impl Tap {
+    fn open(groups: &[(&str, &str)]) -> Option<Tap> {
         let lib = Lib::open()?;
         let mut all: Option<Owned> = None;
-        for (g, s) in [CORES, GPU, MEMORY, SCREEN, SSD, KNOCKS] {
+        for (g, s) in groups {
             let (g, s) = (Owned::string(g)?, if s.is_empty() { None } else { Owned::string(s) });
             // SAFETY: live CFStrings, or null for "any subgroup".
             let c = Owned::new(unsafe { (lib.channels)(g.0, s.as_ref().map_or(std::ptr::null(), |s| s.0), 0, 0, 0) });
@@ -356,24 +356,21 @@ impl Chip {
         }
         // SAFETY: the subscription and its own channels.
         let first = Owned::new(unsafe { (lib.sample)(subscription, channels.0, std::ptr::null()) })?;
-        let io = sys::run("ioreg", &["-r", "-n", "pmgr", "-w0", "-d1"], Duration::from_secs(5)).unwrap_or_default();
-        let speeds = Speeds { calm: steps(&io, "voltage-states1-sram"), fast: steps(&io, "voltage-states5-sram") };
-        Some(Chip { lib, subscription, channels, key: Owned::string("IOReportChannels")?, last: (first, Instant::now()), speeds, per_sec: 0.0 })
+        Some(Tap { lib, subscription, channels, key: Owned::string("IOReportChannels")?, last: (first, Instant::now()) })
     }
 
-    /// What happened since the last call.
-    fn read(&mut self) -> Option<Machine> {
+    /// What happened since the last call, and how long that was.
+    fn read(&mut self) -> Option<(Vec<Line>, Duration)> {
         // SAFETY: all objects are alive: we own them, or the delta does for
         // as long as `lines` is being built.
-        let (lines, now) = unsafe {
+        unsafe {
             let new = Owned::new((self.lib.sample)(self.subscription, self.channels.0, std::ptr::null()))?;
             let now = Instant::now();
             let delta = Owned::new((self.lib.delta)(self.last.0 .0, new.0, std::ptr::null()))?;
             let secs = now - self.last.1;
             self.last = (new, now);
-            (self.lines(&delta), secs)
-        };
-        Some(machine(&lines, now.as_secs_f64(), &self.speeds, &mut self.per_sec))
+            Some((self.lines(&delta), secs))
+        }
     }
 
     /// # Safety
@@ -398,11 +395,54 @@ impl Chip {
     }
 }
 
-impl Drop for Chip {
+impl Drop for Tap {
     fn drop(&mut self) {
         // SAFETY: a CF object we created.
         unsafe { CFRelease(self.subscription) };
     }
+}
+
+struct Chip {
+    tap: Tap,
+    speeds: Speeds,
+    per_sec: f64,
+}
+
+impl Chip {
+    fn open() -> Option<Chip> {
+        let tap = Tap::open(&[CORES, GPU, MEMORY, SCREEN, SSD, KNOCKS])?;
+        let io = sys::run("ioreg", &["-r", "-n", "pmgr", "-w0", "-d1"], Duration::from_secs(5)).unwrap_or_default();
+        let speeds = Speeds { calm: steps(&io, "voltage-states1-sram"), fast: steps(&io, "voltage-states5-sram") };
+        Some(Chip { tap, speeds, per_sec: 0.0 })
+    }
+
+    /// What happened since the last call.
+    fn read(&mut self) -> Option<Machine> {
+        let (lines, secs) = self.tap.read()?;
+        Some(machine(&lines, secs.as_secs_f64(), &self.speeds, &mut self.per_sec))
+    }
+}
+
+/// Energy the graphics part of the chip takes, for all programs together.
+pub struct GpuEnergy(Tap);
+
+impl GpuEnergy {
+    pub fn open() -> Option<GpuEnergy> {
+        Tap::open(&[ENERGY]).map(GpuEnergy)
+    }
+
+    /// Joules since the last call.
+    pub fn read(&mut self) -> Option<f64> {
+        gpu_joules(&self.0.read()?.0)
+    }
+}
+
+/// This counter is in nJ. Those of the processor stay 0 on macOS 27.
+fn gpu_joules(lines: &[Line]) -> Option<f64> {
+    lines.iter().find(|l| l.group == ENERGY.0 && l.name == "GPU Energy").and_then(|l| match l.value {
+        Value::Count(n) if n >= 0 => Some(n as f64 / 1e9),
+        _ => None,
+    })
 }
 
 #[derive(Default)]

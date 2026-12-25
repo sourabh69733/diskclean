@@ -17,6 +17,39 @@ use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, Syst
 
 pub const HISTORY: usize = 600;
 
+/// Power of a process or an app.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Watts {
+    pub cpu: f32,
+    /// Its part of what the graphics chip takes, by GPU time.
+    pub gpu: f32,
+    /// The part of `cpu` that is a guess from CPU time: macOS does not tell
+    /// the energy of processes of other users.
+    pub guess: f32,
+}
+
+impl Watts {
+    pub fn all(self) -> f32 {
+        self.cpu + self.gpu
+    }
+
+    /// More of it is guessed than measured.
+    pub fn rough(self) -> bool {
+        self.guess > self.all() * 0.5
+    }
+
+    pub fn add(&mut self, o: Watts) {
+        self.cpu += o.cpu;
+        self.gpu += o.gpu;
+        self.guess += o.guess;
+    }
+}
+
+/// "1.24 W", with "about" for a guess. None when it is next to nothing.
+pub fn watts(w: Watts) -> Option<String> {
+    (w.all() >= 0.005).then(|| format!("{}{:.2} W", if w.rough() { "≈" } else { "" }, w.all()))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Proc {
     pub pid: u32,
@@ -29,8 +62,8 @@ pub struct Proc {
     /// Bytes per second read from and written to disk.
     pub read: u64,
     pub write: u64,
-    /// Energy impact as `top -o power` reports it.
-    pub energy: f32,
+    /// Power it takes, almost all of which turns into heat.
+    pub power: Watts,
     /// Network bytes per second (only while the network view is open).
     pub net_in: u64,
     pub net_out: u64,
@@ -46,7 +79,9 @@ pub struct App {
     pub mem: u64,
     pub read: u64,
     pub write: u64,
-    pub energy: f32,
+    pub power: Watts,
+    /// Joules since diskclean was opened.
+    pub used: f64,
     pub net_in: u64,
     pub net_out: u64,
 }
@@ -74,6 +109,8 @@ pub struct Battery {
     pub full: bool,
     /// Watts into (+) or out of (-) the battery.
     pub watts: f64,
+    /// Watts the whole Mac takes, screen and all.
+    pub load: Option<f64>,
     /// Minutes, when macOS has an estimate.
     pub to_empty: Option<u32>,
     pub to_full: Option<u32>,
@@ -132,7 +169,9 @@ pub struct Slow {
     /// 1 normal, 2 warning, 4 critical.
     pub pressure: i32,
     pub battery: Option<Battery>,
-    pub energy: HashMap<u32, f32>,
+    pub power_by: HashMap<u32, Watts>,
+    /// Joules of each process since the last look at them.
+    pub joules: HashMap<u32, f64>,
     pub net: HashMap<u32, (u64, u64)>,
     pub blockers: Vec<Blocker>,
     pub power: Power,
@@ -204,6 +243,9 @@ pub struct Monitor {
     pub wants: Arc<Wants>,
     pub snap: Snap,
     pub hist: History,
+    /// Joules each app has used since diskclean was opened.
+    used: HashMap<String, f64>,
+    pub opened: Instant,
 }
 
 impl Monitor {
@@ -222,7 +264,7 @@ impl Monitor {
             }
             spawn_workers(&slow, &wants);
         }
-        let mut m = Monitor { sys, nets, last: Instant::now(), slow, wants, snap: Snap::default(), hist: History::default() };
+        let mut m = Monitor { sys, nets, last: Instant::now(), slow, wants, snap: Snap::default(), hist: History::default(), used: HashMap::new(), opened: Instant::now() };
         m.snap.host = System::host_name().unwrap_or_default();
         m.refresh();
         Ok(m)
@@ -264,7 +306,8 @@ impl Monitor {
         s.net_in = (rx as f64 / secs) as u64;
         s.net_out = (tx as f64 / secs) as u64;
 
-        let slow = self.slow.lock().unwrap();
+        let mut slow = self.slow.lock().unwrap();
+        let joules = std::mem::take(&mut slow.joules);
         s.mem_used = match &slow.vm {
             Some(v) => v.app + v.wired + v.compressed,
             None => self.sys.used_memory(),
@@ -294,7 +337,7 @@ impl Monitor {
                     mem: sys::footprint(pid).unwrap_or_else(|| p.memory()),
                     read: (du.read_bytes as f64 / secs) as u64,
                     write: (du.written_bytes as f64 / secs) as u64,
-                    energy: slow.energy.get(&pid).copied().unwrap_or(0.0),
+                    power: slow.power_by.get(&pid).copied().unwrap_or_default(),
                     net_in: ni,
                     net_out: no,
                     runtime: p.run_time(),
@@ -306,7 +349,15 @@ impl Monitor {
 
         s.read = s.procs.iter().map(|p| p.read).sum();
         s.write = s.procs.iter().map(|p| p.write).sum();
+        for p in &s.procs {
+            if let Some(j) = joules.get(&p.pid) {
+                *self.used.entry(p.app.clone()).or_default() += j;
+            }
+        }
         s.apps = group(&s.procs);
+        for a in &mut s.apps {
+            a.used = self.used.get(&a.name).copied().unwrap_or(0.0);
+        }
 
         let h = &mut self.hist;
         push(&mut h.cpu, s.cpu.round() as u64);
@@ -332,7 +383,7 @@ impl Monitor {
         let vm = vm_stat();
         let pressure = pressure();
         let battery = battery();
-        let energy = energy();
+        let (power_by, joules) = power_use();
         let blockers = blockers();
         let power = power();
         let disk = sys::disk();
@@ -341,7 +392,7 @@ impl Monitor {
             s.vm = vm;
             s.pressure = pressure;
             s.battery = battery;
-            s.energy = energy;
+            (s.power_by, s.joules) = (power_by, joules);
             s.blockers = blockers;
             s.power = power;
             s.disk = disk;
@@ -434,7 +485,7 @@ pub fn group(procs: &[Proc]) -> Vec<App> {
         a.mem += p.mem;
         a.read += p.read;
         a.write += p.write;
-        a.energy += p.energy;
+        a.power.add(p.power);
         a.net_in += p.net_in;
         a.net_out += p.net_out;
     }
@@ -488,9 +539,14 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
         s.power = p;
         s.disk = d;
     });
-    every(slow, wants, Duration::from_secs(10), false, |s, _| {
-        let e = energy();
-        s.lock().unwrap().energy = e;
+    every(slow, wants, Duration::from_secs(5), false, |s, _| {
+        let (w, j) = power_use();
+        let mut s = s.lock().unwrap();
+        s.power_by = w;
+        // Not yet picked up: both count.
+        for (pid, j) in j {
+            *s.joules.entry(pid).or_default() += j;
+        }
     });
     // `nettop` is the costliest source: only run it while the network view is open.
     every(slow, wants, Duration::from_secs(4), false, |s, w| {
@@ -630,6 +686,9 @@ fn parse_battery(out: &str) -> Option<Battery> {
         charging,
         full: yes("FullyCharged"),
         watts,
+        // On battery the battery knows best; else the Mac's own meter, which
+        // moves about once a minute.
+        load: if !on_ac && watts < 0.0 { Some(-watts) } else { num("SystemLoad").map(|m| m as f64 / 1000.0).filter(|w| *w > 0.0 && *w < 500.0) },
         to_empty: if on_ac { None } else { mins("AvgTimeToEmpty").or(mins("TimeRemaining")) },
         to_full: if charging { mins("AvgTimeToFull") } else { None },
         adapter_w: if on_ac { ioreg_val(adapter, "Watts").and_then(|w| w.parse().ok()) } else { None },
@@ -641,27 +700,115 @@ fn parse_battery(out: &str) -> Option<Battery> {
     })
 }
 
-/// Energy impact per pid, for every user's processes. `top` shows the CPU use
-/// under this name (compared on macOS 27, Apple silicon). We take it from the
-/// kernel, since `top` works 0.8 s for it.
-fn energy() -> HashMap<u32, f32> {
-    let (a, t) = (sys::books(), Instant::now());
-    if a.is_empty() {
-        return top_power();
-    }
-    std::thread::sleep(Duration::from_secs(1));
-    let (b, secs) = (sys::books(), t.elapsed().as_secs_f64());
-    cpu_between(&a, &b, secs)
+/// Counters of the last look, for the change since then.
+struct Meter {
+    books: HashMap<u32, sys::Books>,
+    at: Instant,
+    #[cfg(feature = "gui")]
+    gpu: Option<(crate::chip::GpuEnergy, HashMap<u32, u64>)>,
 }
 
-/// Percent of a core each process used between two looks.
-fn cpu_between(a: &HashMap<u32, sys::Books>, b: &HashMap<u32, sys::Books>, secs: f64) -> HashMap<u32, f32> {
-    b.iter()
-        .filter_map(|(pid, now)| {
-            let used = ((now.cpu - a.get(pid)?.cpu) / secs * 100.0) as f32;
-            (used >= 0.05).then_some((*pid, used))
+impl Meter {
+    fn open() -> Meter {
+        #[cfg(feature = "gui")]
+        let gpu = crate::chip::GpuEnergy::open().map(|g| (g, crate::signs::gpu_time()));
+        Meter {
+            books: sys::books(),
+            at: Instant::now(),
+            #[cfg(feature = "gui")]
+            gpu,
+        }
+    }
+
+    /// Joules since the last look, and how many seconds that was.
+    fn read(&mut self) -> (HashMap<u32, Joules>, f64) {
+        #[cfg(feature = "gui")]
+        let (total, times) = self.gpu.as_mut().map_or((0.0, HashMap::new()), |(meter, old)| {
+            let new = crate::signs::gpu_time();
+            let took = new.iter().map(|(p, t)| (*p, t.saturating_sub(old.get(p).copied().unwrap_or(0)))).collect();
+            *old = new;
+            (meter.read().unwrap_or(0.0), took)
+        });
+        #[cfg(not(feature = "gui"))]
+        let (total, times) = (0.0, HashMap::new());
+        let (books, secs) = (sys::books(), self.at.elapsed().as_secs_f64());
+        self.at = Instant::now();
+        let mut m = processor(&self.books, &books);
+        self.books = books;
+        graphics(&mut m, total, &times);
+        (m, secs)
+    }
+}
+
+/// Energy of a process for one stretch of time, in joules.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Joules {
+    cpu: f64,
+    gpu: f64,
+    guess: bool,
+}
+
+/// What each process took on the processor between two looks. Our own user's
+/// processes have an energy counter. The others are taken to need as much for
+/// a second of CPU as ours did.
+fn processor(a: &HashMap<u32, sys::Books>, b: &HashMap<u32, sys::Books>) -> HashMap<u32, Joules> {
+    let took: Vec<(u32, f64, Option<f64>)> = b
+        .iter()
+        .map(|(pid, now)| {
+            // A new process, or an old number used again: all of it is new.
+            let was = a.get(pid).filter(|w| w.start == now.start && w.cpu <= now.cpu).copied().unwrap_or_default();
+            (*pid, now.cpu - was.cpu, now.energy.map(|e| (e - was.energy.unwrap_or(0.0)).max(0.0)))
+        })
+        .collect();
+    let (secs, joules) = took.iter().filter_map(|t| Some((t.1, t.2?))).fold((0.0, 0.0), |s, t| (s.0 + t.0, s.1 + t.1));
+    // Some Macs do not count energy: then a watt for a busy core.
+    let counted = joules > 0.0;
+    let per_sec = if counted && secs > 0.05 { (joules / secs).clamp(0.1, 10.0) } else { 1.0 };
+    took.into_iter()
+        .map(|(pid, secs, energy)| match energy.filter(|_| counted) {
+            Some(j) => (pid, Joules { cpu: j, ..Joules::default() }),
+            None => (pid, Joules { cpu: secs * per_sec, gpu: 0.0, guess: true }),
         })
         .collect()
+}
+
+/// Shares the energy of the graphics chip out by GPU time.
+fn graphics(m: &mut HashMap<u32, Joules>, total: f64, times: &HashMap<u32, u64>) {
+    let all: u64 = times.values().sum();
+    for (pid, t) in times.iter().filter(|t| *t.1 > 0) {
+        m.entry(*pid).or_default().gpu = total * *t as f64 / all as f64;
+    }
+}
+
+/// Watts of every process now, and its joules since the last call.
+fn power_use() -> (HashMap<u32, Watts>, HashMap<u32, f64>) {
+    thread_local! {
+        static METER: std::cell::RefCell<Option<Meter>> = const { std::cell::RefCell::new(None) };
+    }
+    METER.with_borrow_mut(|meter| {
+        let first = meter.is_none();
+        let meter = meter.get_or_insert_with(Meter::open);
+        if meter.books.is_empty() {
+            // This macOS does not show its books.
+            let w = top_power().into_iter().map(|(p, percent)| (p, Watts { cpu: percent / 100.0, gpu: 0.0, guess: percent / 100.0 })).collect();
+            return (w, HashMap::new());
+        }
+        let sum = |j: &Joules| j.cpu + j.gpu;
+        let mut joules = HashMap::new();
+        // After a long break the average since then is not what happens now.
+        if first || meter.at.elapsed() > Duration::from_secs(30) {
+            if !first {
+                joules = meter.read().0.iter().map(|(p, j)| (*p, sum(j))).collect();
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let (now, secs) = meter.read();
+        for (p, j) in &now {
+            *joules.entry(*p).or_default() += sum(j);
+        }
+        let w = |j: f64| (j / secs) as f32;
+        (now.into_iter().map(|(p, j)| (p, Watts { cpu: w(j.cpu), gpu: w(j.gpu), guess: if j.guess { w(j.cpu) } else { 0.0 } })).filter(|x| x.1.all() > 0.0005).collect(), joules)
+    })
 }
 
 fn top_power() -> HashMap<u32, f32> {
@@ -1123,10 +1270,38 @@ mod tests {
     }
 
     #[test]
-    fn energy_is_the_cpu_use_between_two_looks() {
-        let b = |cpu: f64| sys::Books { cpu, packed: 0 };
-        let m = cpu_between(&[(1, b(2.0)), (2, b(5.0)), (3, b(9.0))].into(), &[(1, b(3.0)), (2, b(5.0)), (3, b(1.0)), (4, b(7.0))].into(), 2.0);
-        assert_eq!(m, [(1, 50.0)].into(), "idle, reused and new ones have none");
+    fn power_is_measured_for_us_and_guessed_for_others() {
+        let own = |cpu: f64, j: f64, start| sys::Books { cpu, energy: Some(j), start, ..Default::default() };
+        let other = |cpu: f64| sys::Books { cpu, ..Default::default() };
+        let a = [(1, own(2.0, 10.0, 7)), (2, own(5.0, 5.0, 7)), (3, other(9.0)), (4, own(50.0, 90.0, 7))].into();
+        let b = [(1, own(3.0, 13.0, 7)), (2, own(5.0, 5.0, 7)), (3, other(9.5)), (4, own(1.0, 1.0, 8)), (5, other(0.25))].into();
+        let mut m = processor(&a, &b);
+        let cpu = |j: f64, guess| Joules { cpu: j, gpu: 0.0, guess };
+        // Ours took 4 J for 2 s, so the others take 2 J for each second.
+        assert_eq!(m, [(1, cpu(3.0, false)), (2, cpu(0.0, false)), (3, cpu(1.0, true)), (4, cpu(1.0, false)), (5, cpu(0.5, true))].into());
+        graphics(&mut m, 8.0, &[(1, 300), (3, 100), (2, 0)].into());
+        assert_eq!((m[&1].gpu, m[&2].gpu, m[&3].gpu), (6.0, 0.0, 2.0), "by GPU time");
+        // A Mac that counts no energy.
+        let b = [(1, own(3.0, 10.0, 7))].into();
+        assert_eq!(processor(&a, &b), [(1, cpu(1.0, true))].into());
+    }
+
+    #[test]
+    fn a_busy_program_takes_power() {
+        let mut kid = std::process::Command::new("/bin/sh").args(["-c", "while :; do :; done"]).spawn().unwrap();
+        let (w, j) = power_use();
+        let _ = kid.kill();
+        let _ = kid.wait();
+        let (w, j) = (w[&kid.id()], j[&kid.id()]);
+        // A core of a Mac takes from a tenth of a watt to some watts.
+        assert!(w.cpu > 0.02 && w.cpu < 15.0 && j > 0.0, "{w:?} {j} J");
+        assert_eq!(w.guess, 0.0, "ours is measured");
+    }
+
+    #[test]
+    fn watts_in_words() {
+        let w = |cpu, guess| Watts { cpu, gpu: 0.0, guess };
+        assert_eq!([w(1.236, 0.0), w(0.5, 0.5), w(0.5, 0.1), w(0.004, 0.0)].map(watts), [Some("1.24 W".into()), Some("≈0.50 W".into()), Some("0.50 W".into()), None]);
     }
 
     #[test]

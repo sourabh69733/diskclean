@@ -142,6 +142,22 @@ pub struct Books {
     pub cpu: f64,
     /// Bytes of memory that are compressed or swapped out.
     pub packed: u64,
+    /// Joules its work on the processor took so far, and when it started (in
+    /// clock ticks). Only for our own user's processes.
+    pub energy: Option<f64>,
+    pub start: u64,
+}
+
+/// CPU ticks, start and energy (nJ) of a process of our own user.
+fn usage(pid: u32) -> Option<(u64, u64, u64)> {
+    // rusage_info_v6: 58 numbers.
+    let mut b = [0u64; 58];
+    // SAFETY: flavor 6 writes one rusage_info_v6 (464 bytes) into the buffer.
+    if unsafe { proc_pid_rusage(pid as i32, 6, b.as_mut_ptr()) } == 0 {
+        return Some((b[2] + b[3], b[10], b[42]));
+    }
+    // An older macOS.
+    cpu_ticks(pid).map(|(c, s)| (c, s, 0))
 }
 
 /// The kernel's ledger of every process, also those of other users, in about
@@ -216,8 +232,9 @@ pub fn books() -> std::collections::HashMap<u32, Books> {
             // The books leave out some time inside the kernel, up to a tenth.
             // For our own user's processes there is an exact number.
             (r == 0 && n > cpu.max(packed) as i64).then(|| {
-                let cpu = cpu_ticks(pid).map_or(e[cpu].balance.max(0) as f64 * unit, |t| t.0 as f64 * tick_ns() / 1e9);
-                (pid, Books { cpu, packed: e[packed].balance.max(0) as u64 })
+                let own = usage(pid);
+                let cpu = own.map_or(e[cpu].balance.max(0) as f64 * unit, |u| u.0 as f64 * tick_ns() / 1e9);
+                (pid, Books { cpu, packed: e[packed].balance.max(0) as u64, energy: own.map(|u| u.2 as f64 / 1e9), start: own.map_or(0, |u| u.1) })
             })
         })
         .collect()

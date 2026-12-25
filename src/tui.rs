@@ -189,6 +189,14 @@ fn heat(p: f64) -> Color {
     }
 }
 
+fn warm(watts: f32) -> Color {
+    match view::warm(watts) {
+        Heat::High => Color::Red,
+        Heat::Mid => Color::Yellow,
+        Heat::Low => Color::Green,
+    }
+}
+
 fn bar(frac: f64, w: usize) -> String {
     let n = ((frac.clamp(0.0, 1.0) * w as f64).round() as usize).min(w);
     format!("{}{}", "█".repeat(n), "░".repeat(w - n))
@@ -294,7 +302,7 @@ fn draw(f: &mut Frame, ui: &mut Ui) {
 const HELP_KEYS: &str = "\
 1-7 / ←→ / Tab   switch view
 ↑↓ j k PgUp PgDn select a row
-c m e d w n      sort by CPU, memory, energy, disk, network, name
+c m e d w n      sort by CPU, memory, power, disk, network, name
 /                filter by name (Enter keeps it, Esc clears)
 Enter            (Apps) show that app's processes
 x                quit the selected app or process (asks first)
@@ -302,7 +310,7 @@ r                (Disk) measure watched folders again
 space / p        pause updates
 q / Esc          exit
 
-Energy is macOS's own \"energy impact\" (Activity Monitor scale).
+Power is in watts, almost all of it turns into heat. ≈ is an estimate.
 CPU 100% means one full core.";
 
 fn popup(f: &mut Frame, title: &str, text: &str) {
@@ -367,8 +375,8 @@ fn overview(f: &mut Frame, area: Rect, ui: &mut Ui, slow: &Slow) {
     top_list(
         f,
         c,
-        "Top energy",
-        apps.iter().take(n).filter(|x| x.energy > 0.0).map(|x| (x.name.clone(), format!("{:.1}", x.energy), heat(x.energy as f64))),
+        "Top power",
+        apps.iter().take(n).filter_map(|x| Some((x.name.clone(), monitor::watts(x.power)?, warm(x.power.all())))),
     );
 }
 
@@ -542,14 +550,14 @@ fn apps(f: &mut Frame, area: Rect, ui: &mut Ui) {
                 Cell::from(Line::from(a.procs.to_string()).right_aligned()),
                 Cell::from(Line::from(format!("{:.1}", a.cpu)).right_aligned()).style(Style::new().fg(heat(a.cpu as f64 / 2.0))),
                 Cell::from(Line::from(size(a.mem)).right_aligned()).style(Style::new().fg(heat(a.mem as f64 * 400.0 / total_mem))),
-                Cell::from(Line::from(if a.energy > 0.0 { format!("{:.1}", a.energy) } else { "·".into() }).right_aligned()),
+                Cell::from(Line::from(monitor::watts(a.power).unwrap_or("·".into())).right_aligned()),
                 Cell::from(Line::from(rate(a.read)).right_aligned()),
                 Cell::from(Line::from(rate(a.write)).right_aligned()),
             ])
         })
         .collect();
     ui.rows = list.iter().map(|a| (a.name.clone(), monitor::roots(&s.procs, a))).collect();
-    let header = ["App", "Procs", "CPU %", "Memory", "Energy", "Read", "Write"];
+    let header = ["App", "Procs", "CPU %", "Memory", "Power", "Read", "Write"];
     let widths = [Constraint::Min(24), Constraint::Length(6), Constraint::Length(8), Constraint::Length(10), Constraint::Length(8), Constraint::Length(11), Constraint::Length(11)];
     let title = format!("Apps ({}) · sorted by {}", list.len(), ui.sort.label());
     table(f, area, &title, &header, rows, &widths, &mut ui.table);
@@ -568,7 +576,7 @@ fn procs(f: &mut Frame, area: Rect, ui: &mut Ui) {
                 Cell::from(p.app.clone()).style(Style::new().fg(Color::DarkGray)),
                 Cell::from(Line::from(format!("{:.1}", p.cpu)).right_aligned()).style(Style::new().fg(heat(p.cpu as f64 / 2.0))),
                 Cell::from(Line::from(size(p.mem)).right_aligned()),
-                Cell::from(Line::from(if p.energy > 0.0 { format!("{:.1}", p.energy) } else { "·".into() }).right_aligned()),
+                Cell::from(Line::from(monitor::watts(p.power).unwrap_or("·".into())).right_aligned()),
                 Cell::from(Line::from(rate(p.read)).right_aligned()),
                 Cell::from(Line::from(rate(p.write)).right_aligned()),
                 Cell::from(Line::from(if p.runtime > s.uptime { "·".into() } else { dur(p.runtime) }).right_aligned()).style(Style::new().fg(Color::DarkGray)),
@@ -576,14 +584,14 @@ fn procs(f: &mut Frame, area: Rect, ui: &mut Ui) {
         })
         .collect();
     ui.rows = list.iter().map(|p| (format!("{} ({})", p.name, p.pid), vec![p.pid])).collect();
-    let header = ["PID", "Process", "App", "CPU %", "Memory", "Energy", "Read", "Write", "Running"];
+    let header = ["PID", "Process", "App", "CPU %", "Memory", "Power", "Read", "Write", "Running"];
     let widths = [
         Constraint::Length(7),
         Constraint::Min(18),
         Constraint::Length(22),
         Constraint::Length(7),
         Constraint::Length(10),
-        Constraint::Length(7),
+        Constraint::Length(8),
         Constraint::Length(11),
         Constraint::Length(11),
         Constraint::Length(8),
@@ -685,23 +693,23 @@ fn power(f: &mut Frame, area: Rect, ui: &mut Ui, slow: &Slow) {
     }
     f.render_widget(Paragraph::new(l).wrap(Wrap { trim: true }).block(panel("Power settings")), settings_a);
 
-    let mut list: Vec<App> = ui.mon.snap.apps.iter().filter(|a| a.energy > 0.0 && view::matches(&ui.filter, *a)).cloned().collect();
+    let mut list: Vec<App> = ui.mon.snap.apps.iter().filter(|a| a.power.all() >= 0.005 && view::matches(&ui.filter, *a)).cloned().collect();
     view::sort(&mut list, Sort::Energy);
-    let total: f32 = list.iter().map(|a| a.energy).sum::<f32>().max(0.1);
+    let total: f32 = list.iter().map(|a| a.power.all()).sum::<f32>().max(0.001);
     let bw = 14;
     let rows: Vec<Row> = list
         .iter()
         .map(|a| {
             Row::new(vec![
                 Cell::from(a.name.clone()),
-                Cell::from(Line::from(format!("{:.1}", a.energy)).right_aligned()).style(Style::new().fg(heat(a.energy as f64))),
-                Cell::from(Span::styled(bar((a.energy / total) as f64, bw), Style::new().fg(Color::Yellow))),
+                Cell::from(Line::from(monitor::watts(a.power).unwrap_or_default()).right_aligned()).style(Style::new().fg(warm(a.power.all()))),
+                Cell::from(Span::styled(bar((a.power.all() / total) as f64, bw), Style::new().fg(Color::Yellow))),
                 Cell::from(Line::from(format!("{:.0}%", a.cpu)).right_aligned()),
             ])
         })
         .collect();
     ui.rows = list.iter().map(|a| (a.name.clone(), monitor::roots(&ui.mon.snap.procs, a))).collect();
-    table(f, right, "Battery use by app (energy impact, updates every 10 s)", &["App", "Energy", "Share", "CPU"], rows, &[Constraint::Min(20), Constraint::Length(7), Constraint::Length(bw as u16 + 1), Constraint::Length(6)], &mut ui.table);
+    table(f, right, "Heat and power by app (updates every 5 s, ≈ estimate)", &["App", "Power", "Share", "CPU"], rows, &[Constraint::Min(20), Constraint::Length(8), Constraint::Length(bw as u16 + 1), Constraint::Length(6)], &mut ui.table);
 }
 
 fn network(f: &mut Frame, area: Rect, ui: &mut Ui) {

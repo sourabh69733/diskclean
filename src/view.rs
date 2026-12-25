@@ -32,7 +32,7 @@ impl Sort {
             Sort::Count => "count",
             Sort::Cpu => "CPU",
             Sort::Mem => "memory",
-            Sort::Energy => "energy",
+            Sort::Energy => "power",
             Sort::Disk => "disk",
             Sort::Read => "disk read",
             Sort::Write => "disk write",
@@ -65,7 +65,7 @@ impl Row for App {
             Sort::Count => self.procs as f64,
             Sort::Cpu => self.cpu as f64,
             Sort::Mem => self.mem as f64,
-            Sort::Energy => self.energy as f64,
+            Sort::Energy => self.power.all() as f64,
             Sort::Disk => (self.read + self.write) as f64,
             Sort::Read => self.read as f64,
             Sort::Write => self.write as f64,
@@ -92,7 +92,7 @@ impl Row for Proc {
             Sort::Count => self.pid as f64,
             Sort::Cpu => self.cpu as f64,
             Sort::Mem => self.mem as f64,
-            Sort::Energy => self.energy as f64,
+            Sort::Energy => self.power.all() as f64,
             Sort::Disk => (self.read + self.write) as f64,
             Sort::Read => self.read as f64,
             Sort::Write => self.write as f64,
@@ -135,6 +135,29 @@ pub enum Heat {
     High,
 }
 
+/// How warm an app makes the Mac: from 3 W high, from 1 W mid.
+pub fn warm(watts: f32) -> Heat {
+    if watts >= 3.0 {
+        Heat::High
+    } else if watts >= 1.0 {
+        Heat::Mid
+    } else {
+        Heat::Low
+    }
+}
+
+/// "35 mWh" or "1.20 Wh" from joules.
+pub fn energy(joules: f64) -> String {
+    let mwh = joules / 3.6;
+    if mwh >= 1000.0 {
+        format!("{:.2} Wh", mwh / 1000.0)
+    } else if mwh >= 10.0 {
+        format!("{mwh:.0} mWh")
+    } else {
+        format!("{mwh:.1} mWh")
+    }
+}
+
 /// How busy a percentage is: 80+ high, 50+ mid.
 pub fn heat(pct: f64) -> Heat {
     if pct >= 80.0 {
@@ -169,6 +192,12 @@ mod tests {
         assert_eq!(sorted(&v, Sort::Cpu, "chrome").len(), 1);
         assert_eq!(sorted(&v, Sort::Cpu, "TERMINAL")[0].pid, 2);
         assert_eq!(sorted(&v, Sort::Cpu, "").len(), 2);
+    }
+
+    #[test]
+    fn energy_in_words() {
+        assert_eq!([energy(3600.0), energy(360.0), energy(3.6), energy(7200.0)], ["1.00 Wh", "100 mWh", "1.0 mWh", "2.00 Wh"]);
+        assert_eq!([0.9, 1.0, 3.0].map(warm), [Heat::Low, Heat::Mid, Heat::High]);
     }
 
     #[test]

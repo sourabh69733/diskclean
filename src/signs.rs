@@ -70,7 +70,7 @@ fn parse_gpu(out: &str) -> HashMap<u32, u64> {
     m
 }
 
-fn gpu_time() -> HashMap<u32, u64> {
+pub fn gpu_time() -> HashMap<u32, u64> {
     sys::run("ioreg", &["-c", "AGXDeviceUserClient", "-r", "-d1", "-l", "-w0"], Duration::from_secs(3)).map_or_else(HashMap::new, |o| parse_gpu(&o))
 }
 
