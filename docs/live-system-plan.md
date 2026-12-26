@@ -362,6 +362,13 @@ now costs about 9% and Pointers about 12%.
   City: 370 MB, most of it for drawing; 290 MB since the buffers that live for one picture no
   longer take any. It does not grow in a minute.
 - Watts per app cost about 0.7% of a core: every 5 s one `ioreg` for the GPU time.
+- 0.17.1 against 0.17.0, both open at the same time on a very busy Mac with the display asleep,
+  tools included: City 13.7% -> 9.3% (8.0% while another window is in use), Overview 6.1% ->
+  3.2%, Power 5.8% -> 2.9%. Not yet measured with the display on.
+  - `sysinfo` copied the arguments and environment of every process each second. `procs.rs`
+    asks for the whole list in one call and for the program file only once.
+  - GPU time, memory and pressure come from the kernel, not from `ioreg`, `vm_stat`, `sysctl`.
+  - News from a feed joins the next picture. `request_repaint` drew two extra ones each time.
 - `nettop` first took more than a whole core, because it had no terminal to read keys from. With
   one it costs about 1.5%. It ends when the app quits or is killed; a test checks that.
 
