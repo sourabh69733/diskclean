@@ -332,7 +332,7 @@ impl Room {
             self.time += dt;
         }
         if self.camera.glide(dt) || (busy && live) {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            ctx.request_repaint_after(super::next(&ctx));
         }
 
         let room = Vec2::new(ui.available_width(), (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(320.0));

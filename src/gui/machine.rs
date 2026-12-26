@@ -378,7 +378,7 @@ impl View {
             self.time += dt;
         }
         if self.camera.glide(dt) {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            ctx.request_repaint_after(super::next(&ctx));
         }
         let size = Vec2::new(ui.available_width(), (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(320.0));
         let (all, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());

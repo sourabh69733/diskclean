@@ -143,6 +143,14 @@ pub fn extend_path() {
     std::env::set_var("PATH", parts.join(":"));
 }
 
+/// When a moving picture is due again: 30 a second, or 20 while another
+/// window has the keyboard.
+fn next(ctx: &egui::Context) -> Duration {
+    // Test hook: a window at the side counts as in use, unless DISKCLEAN_ASIDE=idle.
+    let used = ctx.input(|i| i.focused) || std::env::var("DISKCLEAN_ASIDE").is_ok_and(|v| v != "idle");
+    Duration::from_millis(if used { 33 } else { 50 })
+}
+
 pub fn run(_raw: &[String]) -> Result<(), String> {
     extend_path();
 
@@ -152,7 +160,10 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
     if shot.is_none() {
         crate::bar::ensure_running();
     }
-    let opts = eframe::NativeOptions {
+    // Test hook: DISKCLEAN_ASIDE=1400 opens the window that far to the right, on
+    // top of all others so that it keeps drawing, without taking the keyboard.
+    let aside = std::env::var("DISKCLEAN_ASIDE").ok().map(|x| x.parse().unwrap_or(1400.0f32));
+    let mut opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("diskclean")
             // Test hook: DISKCLEAN_WIDTH=points tries a narrower window.
@@ -160,6 +171,13 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
             .with_min_inner_size([920.0, 600.0]),
         ..Default::default()
     };
+    if let Some(x) = aside {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        opts.viewport = opts.viewport.with_active(false).with_always_on_top().with_mouse_passthrough(true).with_position([x, 60.0]);
+        opts.event_loop_builder = Some(Box::new(|b| {
+            b.with_activation_policy(ActivationPolicy::Accessory).with_activate_ignoring_other_apps(false);
+        }));
+    }
     eframe::run_native(
         "diskclean",
         opts,
@@ -529,9 +547,10 @@ impl eframe::App for Gui {
             if !*asked && start.elapsed() > Duration::from_secs(wait) {
                 *asked = true;
                 let path = path.clone();
-                let c = ctx.clone();
+                let (c, start) = (ctx.clone(), *start);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
                     let _ = save_bmp(&path, &img);
+                    eprintln!("{} pictures in {:.0} s", c.cumulative_frame_nr(), start.elapsed().as_secs_f32());
                     c.send_viewport_cmd(egui::ViewportCommand::Close);
                 })));
             }

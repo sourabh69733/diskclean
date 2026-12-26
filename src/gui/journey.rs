@@ -511,7 +511,7 @@ impl Journey {
                 }
             }
             if moving {
-                ctx.request_repaint_after(Duration::from_millis(33));
+                ctx.request_repaint_after(super::next(&ctx));
             }
             return;
         };
@@ -553,7 +553,7 @@ impl Journey {
         // Draw on while the replay runs.
         moving |= self.held.is_none() && self.start.is_some_and(|s| s.elapsed().as_secs_f32() < STEP * steps.len() as f32);
         if moving {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            ctx.request_repaint_after(super::next(&ctx));
         }
     }
 

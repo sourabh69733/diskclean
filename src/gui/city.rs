@@ -1015,7 +1015,7 @@ impl Gui {
             moving = c.town.camera.glide(dt);
         }
         if c.look_up(&self.mon.snap.procs) || moving || c.dive.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            ctx.request_repaint_after(super::next(&ctx));
         } else if lights || !c.waiting.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
