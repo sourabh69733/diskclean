@@ -1,19 +1,20 @@
 //! Live system data for `diskclean live` and `diskclean sys`.
 //!
-//! Fast data (CPU, memory, processes, network, disk I/O) comes from `sysinfo` on
+//! Fast data (CPU, memory, network from `sysinfo`, processes from `procs`) comes on
 //! every `refresh`. Slower macOS sources (vm_stat, battery, energy impact, Docker,
 //! power settings, watched folder sizes) run in background threads and land in
 //! `Slow`, so the screen never waits on them. This module has no screen code, so
 //! a desktop front end can reuse it as is (some fields are only for that).
 #![allow(dead_code)]
 
+use crate::procs::Table;
 use crate::{history, paths, scan, sys};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+use sysinfo::{Networks, System};
 
 pub const HISTORY: usize = 600;
 
@@ -237,6 +238,7 @@ pub struct Wants {
 
 pub struct Monitor {
     sys: System,
+    table: Table,
     nets: Networks,
     last: Instant,
     pub slow: Arc<Mutex<Slow>>,
@@ -264,7 +266,7 @@ impl Monitor {
             }
             spawn_workers(&slow, &wants);
         }
-        let mut m = Monitor { sys, nets, last: Instant::now(), slow, wants, snap: Snap::default(), hist: History::default(), used: HashMap::new(), opened: Instant::now() };
+        let mut m = Monitor { sys, table: Table::default(), nets, last: Instant::now(), slow, wants, snap: Snap::default(), hist: History::default(), used: HashMap::new(), opened: Instant::now() };
         m.snap.host = System::host_name().unwrap_or_default();
         m.refresh();
         Ok(m)
@@ -275,11 +277,7 @@ impl Monitor {
         self.last = Instant::now();
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_memory().with_cpu().with_disk_usage().with_exe(UpdateKind::OnlyIfNotSet),
-        );
+        self.table.refresh();
         self.nets.refresh(true);
 
         let s = &mut self.snap;
@@ -313,34 +311,25 @@ impl Monitor {
             None => self.sys.used_memory(),
         };
         s.procs = self
-            .sys
-            .processes()
-            .values()
-            .filter(|p| p.thread_kind().is_none())
-            .map(|p| {
-                let pid = p.pid().as_u32();
-                let name = p.name().to_string_lossy().to_string();
-                let mut du = p.disk_usage();
-                // The first sample of a process holds its lifetime totals, not a rate.
-                if du.read_bytes == du.total_read_bytes && du.written_bytes == du.total_written_bytes {
-                    du.read_bytes = 0;
-                    du.written_bytes = 0;
-                }
+            .table
+            .all
+            .iter()
+            .map(|(&pid, p)| {
                 let (ni, no) = slow.net.get(&pid).copied().unwrap_or((0, 0));
                 Proc {
                     pid,
-                    ppid: p.parent().map_or(0, |x| x.as_u32()),
-                    app: app_of(pid, &name, p.exe()),
-                    exe: p.exe().map(|e| e.display().to_string()).unwrap_or_default(),
-                    name,
-                    cpu: p.cpu_usage(),
-                    mem: sys::footprint(pid).unwrap_or_else(|| p.memory()),
-                    read: (du.read_bytes as f64 / secs) as u64,
-                    write: (du.written_bytes as f64 / secs) as u64,
+                    ppid: p.parent,
+                    app: app_of(pid, &p.name, p.exe.as_deref()),
+                    exe: p.exe.as_ref().map(|e| e.display().to_string()).unwrap_or_default(),
+                    name: p.name.clone(),
+                    cpu: p.cpu,
+                    mem: p.mem,
+                    read: (p.read as f64 / secs) as u64,
+                    write: (p.write as f64 / secs) as u64,
                     power: slow.power_by.get(&pid).copied().unwrap_or_default(),
                     net_in: ni,
                     net_out: no,
-                    runtime: p.run_time(),
+                    runtime: p.runtime,
                 }
             })
             .collect();
@@ -371,11 +360,7 @@ impl Monitor {
 
     /// Sends SIGTERM to the given processes. Returns how many accepted it.
     pub fn terminate(&self, pids: &[u32]) -> usize {
-        pids.iter()
-            .filter(|&&pid| {
-                self.sys.process(Pid::from_u32(pid)).and_then(|p| p.kill_with(Signal::Term)).unwrap_or(false)
-            })
-            .count()
+        pids.iter().filter(|p| self.table.quit(**p)).count()
     }
 
     /// Runs every slow collector once, in this thread (for `diskclean sys`).
@@ -501,10 +486,10 @@ pub fn roots(procs: &[Proc], app: &App) -> Vec<u32> {
 // ---------------------------------------------------------------- workers
 
 fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
-    let every = |slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>, period: Duration, wake: bool, f: fn(&Mutex<Slow>, &Wants)| {
+    let every = |name: &str, slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>, period: Duration, wake: bool, f: fn(&Mutex<Slow>, &Wants)| {
         let slow = Arc::clone(slow);
         let wants = Arc::clone(wants);
-        std::thread::spawn(move || {
+        sys::thread(name, move || {
             while !wants.stop.load(Relaxed) {
                 let t = Instant::now();
                 if !wants.idle.load(Relaxed) || wake {
@@ -519,18 +504,18 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
             }
         });
     };
-    every(slow, wants, Duration::from_secs(2), false, |s, _| {
+    every("memory", slow, wants, Duration::from_secs(2), false, |s, _| {
         let vm = vm_stat();
         let p = pressure();
         let mut s = s.lock().unwrap();
         s.vm = vm;
         s.pressure = p;
     });
-    every(slow, wants, Duration::from_secs(5), false, |s, _| {
+    every("battery", slow, wants, Duration::from_secs(5), false, |s, _| {
         let b = battery();
         s.lock().unwrap().battery = b;
     });
-    every(slow, wants, Duration::from_secs(15), false, |s, _| {
+    every("power", slow, wants, Duration::from_secs(15), false, |s, _| {
         let b = blockers();
         let p = power();
         let d = sys::disk();
@@ -539,7 +524,7 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
         s.power = p;
         s.disk = d;
     });
-    every(slow, wants, Duration::from_secs(5), false, |s, _| {
+    every("watts", slow, wants, Duration::from_secs(5), false, |s, _| {
         let (w, j) = power_use();
         let mut s = s.lock().unwrap();
         s.power_by = w;
@@ -549,7 +534,7 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
         }
     });
     // `nettop` is the costliest source: only run it while the network view is open.
-    every(slow, wants, Duration::from_secs(4), false, |s, w| {
+    every("nettop", slow, wants, Duration::from_secs(4), false, |s, w| {
         if w.net.load(Relaxed) {
             let n = nettop();
             s.lock().unwrap().net = n;
@@ -559,7 +544,7 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
     });
     // Containers every 10 s; `docker info` (0.7 s of CPU) every 5 min and
     // `docker system df` every 2 min, since those change slowly.
-    every(slow, wants, Duration::from_secs(10), false, |s, _| {
+    every("docker", slow, wants, Duration::from_secs(10), false, |s, _| {
         let (prev, info_due, df_due) = {
             let s = s.lock().unwrap();
             let due = |t: Option<Instant>, secs| t.is_none_or(|t| t.elapsed() >= Duration::from_secs(secs));
@@ -578,7 +563,7 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
         s.docker = Some(d);
     });
     // Watched folder sizes are costly to measure: only when the Disk view asks.
-    every(slow, wants, Duration::from_secs(3600), true, |s, w| {
+    every("folders", slow, wants, Duration::from_secs(3600), true, |s, w| {
         if !w.rescan.swap(false, Relaxed) {
             return;
         }
@@ -597,6 +582,22 @@ fn spawn_workers(slow: &Arc<Mutex<Slow>>, wants: &Arc<Wants>) {
 // ---------------------------------------------------------------- sources
 
 pub fn vm_stat() -> Option<VmMem> {
+    if let Some(p) = sys::pages() {
+        return Some(VmMem {
+            app: p.anonymous.saturating_sub(p.purgeable) * p.size,
+            wired: p.wired * p.size,
+            compressed: p.compressor * p.size,
+            cached: (p.files + p.purgeable) * p.size,
+            free: p.free * p.size,
+            swapins: p.swapins,
+            swapouts: p.swapouts,
+        });
+    }
+    vm_stat_program()
+}
+
+/// The same from the program `vm_stat`.
+fn vm_stat_program() -> Option<VmMem> {
     parse_vm_stat(&sys::run("vm_stat", &[], Duration::from_secs(5))?)
 }
 
@@ -632,9 +633,7 @@ fn parse_vm_stat(out: &str) -> Option<VmMem> {
 }
 
 pub fn pressure() -> i32 {
-    sys::run("sysctl", &["-n", "kern.memorystatus_vm_pressure_level"], Duration::from_secs(3))
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+    sys::number(c"kern.memorystatus_vm_pressure_level").unwrap_or(0)
 }
 
 /// Value after `"Key" = ` or `"Key"=` in ioreg output.
@@ -1227,6 +1226,18 @@ mod tests {
         assert_eq!(v.free, 4686 * PAGE);
         assert_eq!((v.swapins, v.swapouts), (333835, 720963));
         assert!(parse_vm_stat("garbage").is_none());
+    }
+
+    #[test]
+    fn our_own_vm_stat_agrees_with_the_program() {
+        let near = |a: u64, b: u64| a.abs_diff(b) < 300 << 20;
+        // Memory moves between two looks: the best of three.
+        let ok = (0..3).any(|_| {
+            let (a, b) = (vm_stat().unwrap(), vm_stat_program().unwrap());
+            near(a.app, b.app) && near(a.wired, b.wired) && near(a.compressed, b.compressed) && near(a.cached, b.cached) && near(a.free, b.free) && b.swapins - a.swapins < 50_000 && b.swapouts - a.swapouts < 50_000
+        });
+        assert!(ok, "{:?} {:?}", vm_stat(), vm_stat_program());
+        assert!([1, 2, 4].contains(&pressure()));
     }
 
     #[test]

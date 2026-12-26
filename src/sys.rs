@@ -12,6 +12,12 @@ extern "C" {
     fn proc_pidpath(pid: i32, buffer: *mut u8, size: u32) -> i32;
     fn proc_listallpids(buffer: *mut u32, size: i32) -> i32;
     fn mach_timebase_info(out: *mut u32) -> i32;
+    fn mach_host_self() -> u32;
+    fn mach_port_deallocate(task: u32, port: u32) -> i32;
+    static mach_task_self_: u32;
+    static vm_kernel_page_size: usize;
+    fn host_statistics64(host: u32, flavor: i32, out: *mut u32, count: *mut u32) -> i32;
+    fn sysctlbyname(name: *const std::ffi::c_char, old: *mut std::ffi::c_void, size: *mut usize, new: *const std::ffi::c_void, new_size: usize) -> i32;
     fn clock_gettime_nsec_np(clock: i32) -> u64;
 }
 
@@ -62,6 +68,26 @@ pub fn footprint(pid: u32) -> Option<u64> {
     (r == 0 && buf[9] > 0).then_some(buf[9])
 }
 
+/// What a process has used so far.
+#[derive(Clone, Copy, Debug)]
+pub struct Used {
+    /// CPU time in kernel clock ticks.
+    pub ticks: u64,
+    /// As `footprint`.
+    pub mem: u64,
+    /// Bytes read from and written to the disk.
+    pub read: u64,
+    pub write: u64,
+}
+
+/// None for processes of other users.
+pub fn used(pid: u32) -> Option<Used> {
+    let mut b = [0u64; 20];
+    // SAFETY: flavor 2 writes one rusage_info_v2 (160 bytes) into the buffer.
+    let r = unsafe { proc_pid_rusage(pid as i32, 2, b.as_mut_ptr()) };
+    (r == 0).then(|| Used { ticks: b[2] + b[3], mem: b[9], read: b[18], write: b[19] })
+}
+
 /// CPU time a process has used so far, and when it started (both in kernel
 /// clock ticks). None for processes of other users.
 pub fn cpu_ticks(pid: u32) -> Option<(u64, u64)> {
@@ -87,6 +113,55 @@ pub fn uptime() -> f64 {
     const CLOCK_UPTIME_RAW: i32 = 8;
     // SAFETY: reads a clock; no memory is passed.
     unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) as f64 / 1e9 }
+}
+
+/// A 32-bit number the kernel publishes under this name.
+pub fn number(name: &std::ffi::CStr) -> Option<i32> {
+    let (mut v, mut n) = (0i32, 4usize);
+    // SAFETY: the kernel writes at most the 4 bytes of `v`.
+    let r = unsafe { sysctlbyname(name.as_ptr(), (&raw mut v).cast(), &mut n, std::ptr::null(), 0) };
+    (r == 0 && n == 4).then_some(v)
+}
+
+/// Where the memory of the Mac is, in pages of `size` bytes.
+pub struct Pages {
+    pub size: u64,
+    pub free: u64,
+    pub wired: u64,
+    pub purgeable: u64,
+    pub anonymous: u64,
+    pub files: u64,
+    pub compressor: u64,
+    pub swapins: u64,
+    pub swapouts: u64,
+}
+
+pub fn pages() -> Option<Pages> {
+    const HOST_VM_INFO64: i32 = 4;
+    // struct vm_statistics64 as 32-bit words. A newer macOS may have more.
+    let mut w = [0u32; 256];
+    let mut n = w.len() as u32;
+    // SAFETY: the kernel writes at most `n` words. The port is ours to give back.
+    let (r, size) = unsafe {
+        let host = mach_host_self();
+        let r = host_statistics64(host, HOST_VM_INFO64, w.as_mut_ptr(), &mut n);
+        mach_port_deallocate(mach_task_self_, host);
+        (r, vm_kernel_page_size as u64)
+    };
+    let one = |at: usize| w[at / 4] as u64;
+    let two = |at: usize| one(at) | one(at + 4) << 32;
+    (r == 0 && n >= 38).then(|| Pages {
+        size,
+        // Read ahead of time, just in case: `vm_stat` does not call it free.
+        free: one(0).saturating_sub(one(92)),
+        wired: one(12),
+        purgeable: one(88),
+        anonymous: one(140),
+        files: one(136),
+        compressor: one(128),
+        swapins: two(112),
+        swapouts: two(120),
+    })
 }
 
 /// Nanoseconds in one kernel clock tick.
@@ -313,6 +388,16 @@ pub fn short(p: &Path) -> String {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => p.display().to_string(),
     }
+}
+
+/// How long news may wait for the next picture. `request_repaint` would draw
+/// two extra ones at once, also while a picture is due anyway.
+#[cfg(feature = "gui")]
+pub const SOON: Duration = Duration::from_millis(50);
+
+/// A thread with a name, so that a profiler can tell who uses the CPU.
+pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.to_string()).spawn(f);
 }
 
 /// Runs a command and returns its stdout when it succeeds within `timeout`.

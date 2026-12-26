@@ -27,6 +27,9 @@ mod links;
 mod signs;
 #[cfg(feature = "gui")]
 mod probe;
+mod procs;
+#[cfg(feature = "gui")]
+mod registry;
 mod mcp;
 mod monitor;
 mod past;
