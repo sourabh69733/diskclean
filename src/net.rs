@@ -1,7 +1,7 @@
 //! Network bytes of every process, once a second, from one `nettop` that runs
 //! only while a view asks for it.
 
-use crate::monitor;
+use crate::{monitor, sys};
 use eframe::egui;
 use std::collections::HashMap;
 use std::fs::File;
@@ -53,7 +53,7 @@ impl Feed {
             s.running = true;
             s.news.clear();
             let (state, ctx) = (Arc::clone(&self.state), ctx.clone());
-            std::thread::spawn(move || {
+            sys::thread("net", move || {
                 watch(|b| {
                     let mut s = state.lock().unwrap();
                     if s.asked.is_none_or(|t| t.elapsed() > FORGET) {
@@ -61,7 +61,7 @@ impl Feed {
                     }
                     if b.values().any(|(i, o)| i + o > 0) && s.news.len() < 10 {
                         s.news.push(b);
-                        ctx.request_repaint();
+                        ctx.request_repaint_after(sys::SOON);
                     }
                     true
                 });
@@ -171,7 +171,8 @@ mod tests {
                 seen = (seen.0 + i, seen.1 + o);
             }
             secs.push(t.elapsed().as_secs_f64());
-            secs.len() < 8 && (seen.1 as usize) < N
+            // Long enough for the look at its cost, after 4 s.
+            secs.len() < 6 || secs.len() < 9 && (seen.1 as usize) < N
         });
         send.join().unwrap();
         assert_eq!(get.join().unwrap(), N);

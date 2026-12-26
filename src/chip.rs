@@ -470,7 +470,7 @@ impl Feed {
         }
         s.running = true;
         let (state, ctx) = (Arc::clone(&self.state), ctx.clone());
-        std::thread::spawn(move || {
+        sys::thread("chip", move || {
             let mut chip = Chip::open();
             loop {
                 if chip.is_some() {
@@ -484,11 +484,11 @@ impl Feed {
                 s.now = if over { None } else { now };
                 if over || s.closed {
                     s.running = false;
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(sys::SOON);
                     return;
                 }
                 drop(s);
-                ctx.request_repaint();
+                ctx.request_repaint_after(sys::SOON);
             }
         });
     }

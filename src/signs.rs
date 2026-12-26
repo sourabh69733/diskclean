@@ -70,8 +70,13 @@ fn parse_gpu(out: &str) -> HashMap<u32, u64> {
     m
 }
 
+/// The same from the program `ioreg`, which costs 30 times as much.
+pub fn ioreg_gpu() -> Option<HashMap<u32, u64>> {
+    sys::run("ioreg", &["-c", "AGXDeviceUserClient", "-r", "-d1", "-l", "-w0"], Duration::from_secs(3)).map(|o| parse_gpu(&o))
+}
+
 pub fn gpu_time() -> HashMap<u32, u64> {
-    sys::run("ioreg", &["-c", "AGXDeviceUserClient", "-r", "-d1", "-l", "-w0"], Duration::from_secs(3)).map_or_else(HashMap::new, |o| parse_gpu(&o))
+    crate::registry::gpu_time().or_else(ioreg_gpu).unwrap_or_default()
 }
 
 /// 0 fine, 1 warm, 2 hot, 3 critical: how much macOS slows the Mac down.
@@ -121,7 +126,7 @@ impl Feed {
         if !s.running {
             s.running = true;
             let (state, ctx) = (Arc::clone(&self.state), ctx.clone());
-            std::thread::spawn(move || run(&state, &ctx));
+            sys::thread("signs", move || run(&state, &ctx));
         }
         s.signs.clone()
     }
@@ -154,7 +159,7 @@ fn run(state: &Mutex<State>, ctx: &egui::Context) {
             let new = rough(&s.signs) != rough(&signs);
             s.signs = signs;
             if new {
-                ctx.request_repaint();
+                ctx.request_repaint_after(sys::SOON);
             }
         }
         std::thread::sleep(EVERY.saturating_sub(at.elapsed()));

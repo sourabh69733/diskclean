@@ -109,7 +109,7 @@ impl Live {
         // Whatever is left from an earlier visit is old.
         s.ready = false;
         let (state, ctx) = (Arc::clone(&self.state), ctx.clone());
-        std::thread::spawn(move || watch(&state, &ctx));
+        sys::thread("live", move || watch(&state, &ctx));
     }
 }
 
@@ -147,7 +147,7 @@ fn watch(state: &Mutex<State>, ctx: &egui::Context) {
             all.entry(*pid).or_insert(*l);
         }
         if state.lock().unwrap().put(all) {
-            ctx.request_repaint();
+            ctx.request_repaint_after(sys::SOON);
         }
     }
 }

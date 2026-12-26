@@ -263,12 +263,12 @@ impl Wires {
         if !s.running {
             s.running = true;
             let (state, ctx) = (Arc::clone(&self.state), ctx.clone());
-            std::thread::spawn(move || loop {
+            sys::thread("links", move || loop {
                 let new = Arc::new(links(&sys::pids()));
                 let mut s = state.lock().unwrap();
                 if s.value != new {
                     s.value = new;
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(sys::SOON);
                 }
                 drop(s);
                 std::thread::sleep(Duration::from_secs(5));
@@ -305,7 +305,7 @@ impl Eyes {
         if !s.running {
             s.running = true;
             let (state, ctx) = (Arc::clone(&self.state), ctx.clone());
-            std::thread::spawn(move || loop {
+            sys::thread("inside", move || loop {
                 let (pid, old) = {
                     let mut s = state.lock().unwrap();
                     if s.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
@@ -318,7 +318,7 @@ impl Eyes {
                 let mut s = state.lock().unwrap();
                 if s.of == pid {
                     s.value = new;
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(sys::SOON);
                 }
                 drop(s);
                 std::thread::sleep(Duration::from_millis(500));

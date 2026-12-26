@@ -263,7 +263,7 @@ impl Feed {
             s.running = true;
             s.news.clear();
             let (state, ctx) = (Arc::clone(&self.state), ctx.clone());
-            std::thread::spawn(move || run(&state, &ctx));
+            sys::thread("moves", move || run(&state, &ctx));
         }
         std::mem::take(&mut s.news)
     }
@@ -290,7 +290,7 @@ fn run(state: &Mutex<State>, ctx: &egui::Context) {
         if !new.is_empty() {
             s.put(new);
             drop(s);
-            ctx.request_repaint();
+            ctx.request_repaint_after(sys::SOON);
         }
     }
 }
