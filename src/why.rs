@@ -1,6 +1,6 @@
 //! `diskclean why`: what makes the heat, down to who started it.
 
-use crate::cause::{Finding, Id, Report, Tally, MACOS};
+use crate::cause::{Cause, Finding, Id, Now, Report, Tally, MACOS, QUIT, SERVICE};
 use crate::cli::Args;
 use crate::fmt::*;
 use crate::past::span;
@@ -59,6 +59,83 @@ pub fn cost(f: &Finding) -> String {
 
 pub fn guessed(part: f64, all: f64) -> &'static str {
     if part > all * 0.05 { "≈" } else { "" }
+}
+
+/// One owner with everything it had running.
+#[derive(Clone, Debug, Default)]
+pub struct Group {
+    pub name: String,
+    /// Watts, or joules for the past.
+    pub amount: f64,
+    pub guess: f64,
+    pub note: String,
+    pub parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Part {
+    pub name: String,
+    pub amount: f64,
+    pub guess: f64,
+    pub note: String,
+    /// It opened many browsers or programs.
+    pub many: bool,
+    pub stop: Vec<Id>,
+}
+
+fn group(rows: Vec<(Cause, Part, u64)>) -> Vec<Group> {
+    let mut v: Vec<(Group, u64)> = Vec::new();
+    for (c, mut p, mem) in rows {
+        // Nothing is known about those that have quit: each stands for itself.
+        let alone = c.owner == QUIT || c.job.is_empty() && c.folder.is_empty();
+        let name = if c.owner == QUIT { c.text() } else { Cause { job: String::new(), ..c.clone() }.text() };
+        p.name = if c.job.is_empty() { "itself".into() } else { c.job.clone() };
+        let i = v.iter().position(|g| g.0.name == name).unwrap_or_else(|| {
+            v.push((Group { name: name.clone(), ..Group::default() }, 0));
+            v.len() - 1
+        });
+        let (g, m) = &mut v[i];
+        g.amount += p.amount;
+        g.guess += p.guess;
+        *m += mem;
+        if alone && g.parts.is_empty() && (!p.stop.is_empty() || !p.note.is_empty()) || !alone || !g.parts.is_empty() {
+            g.parts.push(p);
+        }
+    }
+    for (g, mem) in &mut v {
+        g.parts.sort_by(|a, b| b.amount.total_cmp(&a.amount));
+        if g.name == SERVICE {
+            g.name = "Background services".into();
+        }
+        if *mem >= 50 << 20 {
+            g.note = size(*mem);
+        }
+    }
+    v.sort_by(|a, b| b.0.amount.total_cmp(&a.0.amount));
+    v.into_iter().map(|g| g.0).collect()
+}
+
+pub fn groups_now(list: &[Now]) -> Vec<Group> {
+    group(
+        list.iter()
+            .map(|n| {
+                let part = Part { amount: n.watts as f64, guess: n.guess as f64, note: starts(n.browser_starts, n.starts), many: n.browser_starts > 0 || n.starts >= 300, stop: n.stop.clone(), ..Part::default() };
+                (n.cause.clone(), part, n.mem)
+            })
+            .collect(),
+    )
+}
+
+pub fn groups_past(list: &[(Cause, Tally)]) -> Vec<Group> {
+    // Most memory at different times does not add up, so it is left out.
+    group(list.iter().map(|(c, t)| (c.clone(), Part { amount: t.joules, guess: t.guess, note: starts(t.browsers, t.starts), many: t.browsers > 0, ..Part::default() }, 0)).collect())
+}
+
+/// "Mostly Claude session in web: 62% (node play.js)."
+pub fn sentence(g: &Group, all: f64) -> String {
+    let part = |x: f64| x * 100.0 / all.max(1e-9);
+    let top = g.parts.first().filter(|p| p.name != "itself" && p.amount > g.amount * 0.5).map_or(String::new(), |p| format!(", mainly {}", p.name));
+    format!("{} {}: {:.0}% of the heat{top}", if part(g.amount) >= 50.0 { "Mostly" } else { "Most by" }, g.name, part(g.amount))
 }
 
 fn print_now(r: &Report, watched: bool) {
@@ -159,4 +236,35 @@ pub fn run(raw: &[String]) -> Result<(), String> {
     }
     println!("Asked {} of {} process(es) to quit.", stop(&f.stop), f.stop.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now(owner: &str, job: &str, folder: &str, watts: f32) -> Now {
+        Now { cause: Cause { owner: owner.into(), job: job.into(), folder: folder.into() }, watts, mem: 100 << 20, ..Now::default() }
+    }
+
+    #[test]
+    fn one_group_for_each_session_and_app() {
+        let list = [now("Claude session", "node play.js", "web", 2.0), now("Chrome", "", "", 1.5), now("Claude session", "", "web", 0.5), now("Claude session", "node play.js", "shop", 1.0), now(QUIT, "node x.js", "lab", 0.2), now(QUIT, "node y.js", "lab", 0.1)];
+        let g = groups_now(&list);
+        let names: Vec<&str> = g.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Claude session in web", "Chrome", "Claude session in shop", "node x.js in lab", "node y.js in lab"]);
+        assert_eq!((g[0].amount, g[0].parts.len(), g[0].note.as_str()), (2.5, 2, "200 MB"));
+        assert_eq!((g[0].parts[0].name.as_str(), g[0].parts[1].name.as_str(), g[1].parts.len()), ("node play.js", "itself", 0));
+        assert_eq!(sentence(&g[0], 5.3), "Most by Claude session in web: 47% of the heat, mainly node play.js");
+        assert_eq!(sentence(&g[1], 2.0), "Mostly Chrome: 75% of the heat");
+    }
+
+    #[test]
+    fn stop_only_the_very_same_process() {
+        let mut kid = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let l = procs::one(kid.id()).unwrap();
+        assert_eq!(stop(&[Id { pid: l.pid, start: (l.start.0 - 1, l.start.1) }, Id { pid: 1, start: (0, 0) }]), 0, "the number was used again, and never pid 1");
+        assert!(kid.try_wait().unwrap().is_none());
+        assert_eq!(stop(&[Id { pid: l.pid, start: l.start }]), 1);
+        assert!(!kid.wait().unwrap().success());
+    }
 }

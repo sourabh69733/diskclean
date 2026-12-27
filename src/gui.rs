@@ -3,6 +3,7 @@
 mod city;
 mod cleaner;
 mod explore;
+mod hot;
 mod images;
 mod facts;
 mod inside;
@@ -57,9 +58,10 @@ enum View {
     Ask,
     City,
     Pointers,
+    Hot,
 }
 
-const VIEWS: [(View, &str, &str); 11] = [
+const VIEWS: [(View, &str, &str); 12] = [
     (View::Overview, "◉", "Overview"),
     (View::History, "◷", "History"),
     (View::Apps, "▦", "Apps"),
@@ -71,6 +73,7 @@ const VIEWS: [(View, &str, &str); 11] = [
     (View::Ask, "◇", "Ask AI"),
     (View::City, "◆", "City"),
     (View::Pointers, "→", "Pointers"),
+    (View::Hot, "🔥", "Why hot?"),
 ];
 
 
@@ -97,6 +100,8 @@ struct Gui {
     paused: bool,
     shot: Option<(String, Instant, bool)>,
     shot_step: usize,
+    /// It had the keyboard in the last picture.
+    front: bool,
     hist_hours: i64,
     /// The recorder's measurements of watched places (every 6 hours).
     hist_spots: Vec<crate::record::SpotRec>,
@@ -108,6 +113,7 @@ struct Gui {
     city: city::City,
     pointers: pointers::Pointers,
     images: images::Images,
+    hot: hot::Hot,
     /// Reload the image list once the running job ends.
     reload_images: bool,
     /// Selected row: app name in Apps, pid in Processes (moved with ↑/↓).
@@ -159,6 +165,8 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
     let shot = std::env::var("DISKCLEAN_SHOT").ok().map(|p| (p, Instant::now(), false));
     if shot.is_none() {
         crate::bar::ensure_running();
+        // For when it was closed; it gets some time to come first.
+        crate::trace::keep(Duration::from_secs(20));
     }
     // Test hook: DISKCLEAN_ASIDE=1400 opens the window that far to the right, on
     // top of all others so that it keeps drawing, without taking the keyboard.
@@ -200,6 +208,7 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 paused: false,
                 shot,
                 shot_step: 0,
+                front: false,
                 hist_hours: 24,
                 hist_spots: Vec::new(),
                 hist: None,
@@ -208,6 +217,7 @@ pub fn run(_raw: &[String]) -> Result<(), String> {
                 city: city::City::default(),
                 pointers: pointers::Pointers::default(),
                 images: images::Images::default(),
+                hot: hot::Hot::default(),
                 reload_images: false,
                 sel_app: None,
                 sel_pid: None,
@@ -536,6 +546,14 @@ impl eframe::App for Gui {
             self.last = Instant::now();
         }
         ctx.request_repaint_after(Duration::from_millis(1000));
+        // The menu bar item brought us to the front and wants a page.
+        let front = ctx.input(|i| i.focused);
+        if front && !self.front {
+            if let Some((v, _, _)) = crate::bar::wanted_view().and_then(|n| VIEWS.get(n.wrapping_sub(1))) {
+                self.set_view(*v);
+            }
+        }
+        self.front = front;
         self.keys(ctx);
         // The journey listens to the space bar only while it is on screen.
         if self.view != View::City {
@@ -586,6 +604,7 @@ impl eframe::App for Gui {
                     View::Ask => self.ask_view(ui),
                     View::City => self.city(ui, &slow),
                     View::Pointers => self.pointers(ui),
+                    View::Hot => self.hot(ui, &slow),
                 });
             });
         self.modals(ui.ctx());
@@ -613,11 +632,18 @@ impl Gui {
         let s = &self.mon.snap;
         ui.label(RichText::new(format!("{}\n{} cores · up {}", s.cpu_brand, s.cores.len(), dur(s.uptime))).size(12.0).color(MUTED));
         ui.add_space(14.0);
-        for (i, (v, icon, name)) in VIEWS.into_iter().enumerate() {
+        // The newest page is the second one here; the numbers of the others stay.
+        let last = VIEWS.len() - 1;
+        for i in [0, last].into_iter().chain(1..last) {
+            let (v, icon, name) = VIEWS[i];
             let sel = self.view == v;
             let text = RichText::new(format!("{icon}   {name}")).size(15.0).color(if sel { Color32::WHITE } else { TEXT });
             let b = egui::Button::new(text)
-                .right_text(RichText::new(if v == View::Pointers { "⌘P".into() } else { format!("⌘{}", (i + 1) % 10) }).size(11.0).color(MUTED))
+                .right_text(RichText::new(match v {
+                    View::Pointers => "⌘P".into(),
+                    View::Hot => "⌘Y".into(),
+                    _ => format!("⌘{}", (i + 1) % 10),
+                }).size(11.0).color(MUTED))
                 .fill(if sel { Color32::from_rgb(40, 70, 95) } else { Color32::TRANSPARENT })
                 .stroke(Stroke::NONE)
                 .min_size(Vec2::new(ui.available_width(), 34.0));
@@ -1732,6 +1758,7 @@ impl Gui {
         self.explorer_modal(ctx);
         self.cleaner_modal(ctx);
         self.images_modal(ctx);
+        self.hot_modal(ctx);
         if self.reload_images && self.job.as_ref().is_none_or(|j| j.done.load(Relaxed)) {
             self.reload_images = false;
             self.images.refresh(ctx);

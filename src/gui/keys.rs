@@ -29,6 +29,7 @@ pub(super) fn register_global(ctx: &egui::Context, hit: &Arc<AtomicBool>) -> Opt
 /// Shortcuts shown in the ⌘? window: (keys, what).
 const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘1 … ⌘0", "Switch view (⌘9 is Ask AI, ⌘0 is City)"),
+    ("⌘Y", "Why is it hot: who started what, and what was left behind"),
     ("⌘P", "Pointers: watch a program's memory; Space pauses it, → runs one line"),
     ("⌘F", "Filter apps and processes by name; in Ask AI, type a question"),
     ("Esc", "Leave the filter, clear it, close a popup, go up a folder in Browse, or leave a building in City"),
@@ -74,6 +75,7 @@ impl Gui {
             || self.show_keys
             || self.explore.as_ref().is_some_and(|e| e.trash.is_some())
             || self.images.confirm.is_some()
+            || self.hot.open_modal()
             || self.cleaner.as_ref().is_some_and(|c| c.confirm)
     }
 
@@ -112,6 +114,9 @@ impl Gui {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P)) {
             self.set_view(View::Pointers);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Y)) {
+            self.set_view(View::Hot);
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             if !matches!(self.view, View::Apps | View::Processes | View::Ask) {
@@ -162,6 +167,7 @@ impl Gui {
             },
             View::Docker => self.images.refresh(ctx),
             View::History => self.hist = None,
+            View::Hot => self.hot.reload(),
             _ => {
                 self.mon.refresh();
                 self.last = Instant::now();
