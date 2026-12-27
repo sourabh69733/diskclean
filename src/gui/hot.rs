@@ -261,7 +261,7 @@ fn reason(ui: &mut Ui, w: &Reason) {
             muted(ui, format!("asked {}", crate::past::clock(w.at)));
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let more = if w.said.is_empty() { w.what.clone() } else { format!("{}\n\nClaude said before: {}", w.what, w.said.chars().take(600).collect::<String>()) };
-                ui.add(egui::Label::new(RichText::new(format!("{}“{}”", if w.unsure { "maybe " } else { "" }, w.what)).size(12.5).color(ACCENT)).truncate()).on_hover_text(more);
+                ui.add(egui::Label::new(if w.told() { RichText::new(format!("{}“{}”", if w.unsure { "maybe " } else { "" }, w.what)).size(12.5).color(ACCENT) } else { RichText::new(&w.what).size(12.5).color(MUTED) }).truncate()).on_hover_text(more);
             });
         });
     });

@@ -35,6 +35,12 @@ pub struct Reason {
 }
 
 impl Reason {
+    /// False if the log has no word about the command.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn told(&self) -> bool {
+        self.what != NONE
+    }
+
     /// What the session's state says about the program: "its session has quit".
     pub fn state(&self, now: i64) -> Option<String> {
         let quiet = now - self.active;
@@ -349,6 +355,29 @@ pub fn question(cause: &Cause, r: &Reason, cost: &str, runs: i64) -> String {
     )
 }
 
+/// Notes a copy of a session that we made, and clears our copies older than
+/// a day: each is a log of some megabytes. Only ids noted here are deleted.
+pub fn made_copy(id: &str) {
+    tidy(&crate::record::data_dir().join("ask-copies.txt"), id, crate::sys::now(), |old| {
+        for p in logs(old) {
+            let _ = std::fs::remove_file(p);
+        }
+    });
+}
+
+fn tidy(list: &Path, id: &str, now: i64, delete: impl Fn(&str)) {
+    let text = std::fs::read_to_string(list).unwrap_or_default();
+    let mut keep = String::new();
+    for (t, old) in text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(t, o)| Some((t.parse::<i64>().ok()?, o))) {
+        if now - t > 86400 {
+            delete(old);
+        } else {
+            keep += &format!("{t} {old}\n");
+        }
+    }
+    let _ = std::fs::write(list, keep + &format!("{now} {id}\n"));
+}
+
 /// The first sentence, not too long.
 fn first(s: &str) -> String {
     let l = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
@@ -443,6 +472,18 @@ mod tests {
         assert_eq!((file_in("node play.mjs"), file_in("bash each.sh"), file_in("npm run lint"), file_in("")), ("play.mjs", "each.sh", "lint", ""));
         assert_eq!(first("\nThe fix works. Next: more."), "The fix works.");
         assert_eq!(first("Running it:"), "Running it");
+    }
+
+    #[test]
+    fn clears_only_its_own_old_copies() {
+        let list = std::env::temp_dir().join(format!("diskclean-copies-{}", std::process::id()));
+        let gone = std::cell::RefCell::new(Vec::new());
+        for (id, now) in [("a", 1000), ("b", 50_000), ("c", 100_000), ("d", 100_001)] {
+            tidy(&list, id, now, |o| gone.borrow_mut().push(o.to_string()));
+        }
+        assert_eq!(*gone.borrow(), ["a"]);
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "50000 b\n100000 c\n100001 d\n");
+        std::fs::remove_file(&list).unwrap();
     }
 
     #[test]

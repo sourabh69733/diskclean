@@ -384,6 +384,9 @@ fn talk(question: &str, choice: &str, how: Talk) -> Result<(), String> {
         (Some(a), _) if !a.trim().is_empty() => {
             println!("\n{}", a.trim());
             if let Some(id) = session {
+                if matches!(how, Talk::Copy(_)) {
+                    crate::reason::made_copy(&id);
+                }
                 // `ask --continue` goes on about this Mac, not with a copy.
                 if !copy {
                     let _ = fs::write(session_file(), json!({"backend": backend_key(backend), "id": id}).to_string());

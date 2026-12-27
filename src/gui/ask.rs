@@ -120,7 +120,7 @@ impl Gui {
             ui.horizontal(|ui| {
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.ask.question)
-                        .hint_text(if talking { "Follow up, e.g. And yesterday?   (Return to send)" } else { "e.g. Why was my laptop hot at 3pm?   (Return to ask)" })
+                        .hint_text(if self.ask.turns.last().is_some_and(|t| t.about.is_some()) { "Follow up, e.g. What breaks if I stop it?   (Return to send)" } else if talking { "Follow up, e.g. And yesterday?   (Return to send)" } else { "e.g. Why was my laptop hot at 3pm?   (Return to ask)" })
                         .desired_width(ui.available_width() - if talking { 420.0 } else { 250.0 }),
                 );
                 if std::mem::take(&mut self.focus_filter) {
