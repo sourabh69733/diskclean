@@ -129,7 +129,7 @@ pub fn label(path: &str, words: &[String], app: &str) -> (Kind, String) {
         return (Kind::Program, script(words).map_or(r.to_string(), |s| format!("{r} {s}")));
     }
     if TOOLS.contains(&called) {
-        return (Kind::Program, tool(called, &words[1..]));
+        return (Kind::Program, tool(called, words.get(1..).unwrap_or_default()));
     }
     if in_app {
         return (Kind::App, app.to_string());
@@ -792,6 +792,7 @@ mod tests {
         assert_eq!(n("/opt/bin/node", "node|/opt/bin/npm|run|build|--token|secret"), "npm run build");
         assert_eq!(n("/opt/bin/node", "node|/opt/lib/npm/bin/npx-cli.js|--yes|x"), "npx");
         assert_eq!(n("/opt/bin/cargo", "cargo"), "cargo");
+        assert_eq!(label("/usr/bin/git", &[], "git").1, "git", "it quit before it could tell");
         assert_eq!(n("/opt/bin/node", "node|-r|./hook.js|run.js"), "node run.js", "its value is no script");
         assert_eq!(n("/x/Python.framework/Versions/3/Resources/Python.app/Contents/MacOS/Python", "python3|-m|pytest|-q"), "python -m pytest");
         assert_eq!(n("/opt/bin/node", "node"), "node");
