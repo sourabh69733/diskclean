@@ -38,6 +38,7 @@ fn tools() -> Value {
     json!([
         {"name": "status_now", "description": "Live state of this Mac right now: CPU, memory and swap, battery, disk free, the busiest apps with their normal CPU, Docker, and warnings. Takes about 2 seconds.", "inputSchema": none},
         {"name": "history", "description": "What happened over a time range, from the recorder (one sample a minute): average and peak CPU, memory, battery used, disk free change, network, the apps that used most CPU (heat) and most CPU on battery (drain) compared with their normal, the busiest hours, and alerts. Use for questions like 'why was it hot at 3pm' or 'what drained the battery today'.", "inputSchema": range("24 hours ago")},
+        {"name": "why_hot", "description": "The root cause of heat and battery drain: energy of every process counted for whoever started it, e.g. 'node play.js' run by a 'Claude session' in folder 'web', with the test (headless) browsers it opened kept apart from the user's own browser. Also trouble found: programs left behind after what started them quit, the same thing opened again and again, a core kept busy for long. FIRST choice for 'why is it hot / draining / slow', 'which Claude session', 'what opens Chrome'. No arguments: now. With from (and to): sums over that time. To stop something the user opens Why hot? (Cmd-Y) in diskclean or runs `diskclean why --stop N`; you can not.", "inputSchema": range("now")},
         {"name": "blame", "description": "Who used the battery, made the heat and filled the memory over a time range: battery percent per app (an estimate from this Mac's own watts-per-core fit; includes screen/idle, macOS system processes and sleep), extra watts per app, and memory footprint per app including while memory pressure was high. Use for 'why does my battery drain', 'why is it hot', 'what eats my RAM'. Default: last 3 days.", "inputSchema": range("3 days ago")},
         {"name": "unusual", "description": "What is out of line with this Mac's own normal over the 7 days before: apps using far more CPU than usual or new heavy apps, total CPU, swap, battery drain.", "inputSchema": range("15 minutes ago")},
         {"name": "disk_forecast", "description": "Disk free now, change over a day and a week, how fast space is used (with and without cleanups), days until only 10 GB is left, and which watched folders grew or shrank in the last day and week.", "inputSchema": none},
@@ -234,6 +235,83 @@ fn blame(args: &Value) -> Result<Value, String> {
         "battery": battery.unwrap_or_else(|| json!("less than 15 minutes awake on battery in this range")),
         "heat": r.heat.iter().filter(|h| h.1 >= 0.1).take(8).map(|(a, avg, peak)| json!({"app": a, "avg_extra_watts": r2(*avg as f32), "max_watts": r2(*peak as f32)})).collect::<Vec<_>>(),
         "memory": memory,
+    }))
+}
+
+/// Names for the AI. With hidden names a folder becomes "project 1" and a
+/// script only the kind of program it is.
+struct Names {
+    hide: bool,
+    seen: std::cell::RefCell<Vec<String>>,
+}
+
+impl Names {
+    fn folder(&self, f: &str) -> Option<String> {
+        if f.is_empty() || !self.hide {
+            return (!f.is_empty()).then(|| f.to_string());
+        }
+        let mut seen = self.seen.borrow_mut();
+        let i = seen.iter().position(|s| s == f).unwrap_or_else(|| {
+            seen.push(f.to_string());
+            seen.len() - 1
+        });
+        Some(format!("project {}", i + 1))
+    }
+
+    fn job(&self, c: &crate::cause::Cause) -> Option<String> {
+        let j = c.job.as_str();
+        if j.is_empty() || c.owner == crate::cause::MACOS || !self.hide || j.starts_with("test ") || j == "shell commands" {
+            return (!j.is_empty()).then(|| j.to_string());
+        }
+        Some(format!("{} (name hidden)", j.split(' ').next().unwrap_or("program")))
+    }
+
+    /// A finding in words, without names.
+    fn finding(&self, f: &crate::cause::Finding) -> String {
+        use crate::cause::Sort;
+        if !self.hide {
+            return format!("{}. {}", f.text, f.detail);
+        }
+        match f.sort {
+            Sort::Left => format!("{} process(es) left behind by something that has quit (name hidden)", f.stop.len()),
+            Sort::Again => "a program starts the same thing again and again (name hidden)".into(),
+            Sort::Stuck => "a program keeps a whole core busy for long (name hidden)".into(),
+        }
+    }
+}
+
+fn why_hot(args: &Value) -> Result<Value, String> {
+    use crate::{trace, why};
+    let names = Names { hide: hide(), seen: Default::default() };
+    let note = "Watts of programs only: screen, radios and memory belong to no program. Energy of macOS's own processes is estimated.";
+    let some = |n: u32| (n > 0).then_some(n);
+    if args.get("from").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+        let (from, to) = range(args, 86400)?;
+        let live = trace::ask();
+        let (secs, list) = trace::history(from, to, live.as_ref());
+        if secs < 1.0 {
+            return Err("nothing recorded in that time: the menu bar item records this while it runs (since version 0.18)".into());
+        }
+        let all: f64 = list.iter().map(|x| x.1.joules).sum();
+        return Ok(json!({
+            "from": stamp(from), "to": stamp(to), "watched_for": crate::past::span(secs as i64), "note": note,
+            "avg_watts": r2((all / secs) as f32), "watt_hours": r2((all / 3600.0) as f32),
+            "by_cause": list.iter().filter(|x| why::share(&x.1, all) >= 0.5 || x.1.browsers > 0).take(25).map(|(c, t)| json!({
+                "started_by": c.owner, "folder": names.folder(&c.folder), "what": names.job(c), "percent": r2(why::share(t, all) as f32),
+                "watt_hours": r2((t.joules / 3600.0) as f32), "cpu_time": crate::past::span(t.secs as i64),
+                "programs_started": some(t.starts), "test_browsers_opened": some(t.browsers), "peak_memory": size(t.mem)})).collect::<Vec<_>>(),
+        }));
+    }
+    let (r, watched) = why::now(Duration::from_secs(3)).ok_or("could not watch the processes")?;
+    Ok(json!({
+        "time": stamp(r.time), "note": note,
+        "limit": (!watched).then_some("The menu bar item is not running, so this was only a 3 second look: parents that have quit are unknown."),
+        "program_watts": r2(r.now.iter().map(|n| n.watts).sum()),
+        "by_cause": r.now.iter().filter(|n| n.watts >= 0.02 || n.browser_starts > 0 || n.mem > 1 << 30).take(25).map(|n| json!({
+            "started_by": n.cause.owner, "folder": names.folder(&n.cause.folder), "what": names.job(&n.cause), "watts": r2(n.watts), "cores": r2(n.cores), "memory": size(n.mem),
+            "processes": n.procs, "test_browsers_open": some(n.test_browsers), "test_browsers_opened_last_10_min": some(n.browser_starts), "programs_started_last_10_min": some(n.starts),
+            "about": crate::cause::about(&n.cause.job)})).collect::<Vec<_>>(),
+        "trouble": r.findings.iter().map(|f| json!({"what": names.finding(f), "cost": why::cost(f), "can_be_stopped": !f.stop.is_empty()})).collect::<Vec<_>>(),
     }))
 }
 
@@ -466,6 +544,7 @@ pub fn call(name: &str, args: &Value, client: &str) -> Result<Value, String> {
         "history" => history(args),
         "unusual" => unusual(args),
         "blame" => blame(args),
+        "why_hot" => why_hot(args),
         "disk_forecast" => disk_forecast(),
         "clean_plan" => clean_plan(),
         "process_info" => process_info(args),
@@ -550,6 +629,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidden_names_stay_here() {
+        use crate::cause::{Cause, Finding, Sort, MACOS};
+        let c = |owner: &str, job: &str| Cause { owner: owner.into(), job: job.into(), folder: "secret-plan".into() };
+        let f = Finding { sort: Sort::Left, text: "node secret.js runs on".into(), detail: "Started by Claude session in secret-plan.".into(), cores: 1.0, mem: 0, stop: Vec::new() };
+        let n = Names { hide: true, seen: Default::default() };
+        assert_eq!((n.folder("secret-plan"), n.folder("other"), n.folder("secret-plan"), n.folder("")), (Some("project 1".into()), Some("project 2".into()), Some("project 1".into()), None));
+        assert_eq!(n.job(&c("Claude session", "node secret.js")).unwrap(), "node (name hidden)");
+        assert_eq!(n.job(&c("Claude session", "test Chrome")).unwrap(), "test Chrome");
+        assert_eq!(n.job(&c(MACOS, "mds_stores")).unwrap(), "mds_stores");
+        assert!(!n.finding(&f).contains("secret"));
+        let n = Names { hide: false, seen: Default::default() };
+        assert_eq!(n.job(&c("Claude session", "node secret.js")).unwrap(), "node secret.js");
+        assert!(n.finding(&f).contains("secret-plan"));
+    }
+
+    #[test]
     fn protocol_handshake_and_errors() {
         let mut client = String::new();
         let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "claude-code"}}});
@@ -559,7 +654,7 @@ mod tests {
         assert!(handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), &mut client).is_none());
         let l = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), &mut client).unwrap();
         let names: Vec<&str> = l["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 11);
         for t in l["result"]["tools"].as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().len() > 40);

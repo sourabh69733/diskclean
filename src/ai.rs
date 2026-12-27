@@ -217,6 +217,7 @@ fn step_text(tool: &str) -> &'static str {
         "history" => "reading the history",
         "unusual" => "comparing with what is normal",
         "blame" => "working out what used the battery and memory",
+        "why_hot" => "tracing the heat to who started it",
         "disk_forecast" => "checking the disk forecast",
         "clean_plan" => "listing what can be cleaned",
         "process_info" => "looking up processes",
