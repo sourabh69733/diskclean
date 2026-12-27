@@ -700,7 +700,7 @@ fn parse_battery(out: &str) -> Option<Battery> {
 }
 
 /// Counters of the last look, for the change since then.
-struct Meter {
+pub struct Meter {
     books: HashMap<u32, sys::Books>,
     at: Instant,
     #[cfg(feature = "gui")]
@@ -708,7 +708,7 @@ struct Meter {
 }
 
 impl Meter {
-    fn open() -> Meter {
+    pub fn open() -> Meter {
         #[cfg(feature = "gui")]
         let gpu = crate::chip::GpuEnergy::open().map(|g| (g, crate::signs::gpu_time()));
         Meter {
@@ -720,7 +720,7 @@ impl Meter {
     }
 
     /// Joules since the last look, and how many seconds that was.
-    fn read(&mut self) -> (HashMap<u32, Joules>, f64) {
+    pub fn read(&mut self) -> (HashMap<u32, Joules>, f64) {
         #[cfg(feature = "gui")]
         let (total, times) = self.gpu.as_mut().map_or((0.0, HashMap::new()), |(meter, old)| {
             let new = crate::signs::gpu_time();
@@ -741,10 +741,12 @@ impl Meter {
 
 /// Energy of a process for one stretch of time, in joules.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Joules {
-    cpu: f64,
-    gpu: f64,
-    guess: bool,
+pub struct Joules {
+    pub cpu: f64,
+    pub gpu: f64,
+    pub guess: bool,
+    /// Seconds of CPU.
+    pub secs: f64,
 }
 
 /// What each process took on the processor between two looks. Our own user's
@@ -765,8 +767,8 @@ fn processor(a: &HashMap<u32, sys::Books>, b: &HashMap<u32, sys::Books>) -> Hash
     let per_sec = if counted && secs > 0.05 { (joules / secs).clamp(0.1, 10.0) } else { 1.0 };
     took.into_iter()
         .map(|(pid, secs, energy)| match energy.filter(|_| counted) {
-            Some(j) => (pid, Joules { cpu: j, ..Joules::default() }),
-            None => (pid, Joules { cpu: secs * per_sec, gpu: 0.0, guess: true }),
+            Some(j) => (pid, Joules { cpu: j, secs, ..Joules::default() }),
+            None => (pid, Joules { cpu: secs * per_sec, gpu: 0.0, guess: true, secs }),
         })
         .collect()
 }
@@ -1286,15 +1288,18 @@ mod tests {
         let other = |cpu: f64| sys::Books { cpu, ..Default::default() };
         let a = [(1, own(2.0, 10.0, 7)), (2, own(5.0, 5.0, 7)), (3, other(9.0)), (4, own(50.0, 90.0, 7))].into();
         let b = [(1, own(3.0, 13.0, 7)), (2, own(5.0, 5.0, 7)), (3, other(9.5)), (4, own(1.0, 1.0, 8)), (5, other(0.25))].into();
-        let mut m = processor(&a, &b);
-        let cpu = |j: f64, guess| Joules { cpu: j, gpu: 0.0, guess };
+        let took = processor(&a, &b);
+        assert_eq!((took[&1].secs, took[&3].secs, took[&4].secs), (1.0, 0.5, 1.0));
+        let plain = |m: HashMap<u32, Joules>| -> HashMap<u32, Joules> { m.into_iter().map(|(p, j)| (p, Joules { secs: 0.0, ..j })).collect() };
+        let mut m = plain(took);
+        let cpu = |j: f64, guess| Joules { cpu: j, gpu: 0.0, guess, secs: 0.0 };
         // Ours took 4 J for 2 s, so the others take 2 J for each second.
         assert_eq!(m, [(1, cpu(3.0, false)), (2, cpu(0.0, false)), (3, cpu(1.0, true)), (4, cpu(1.0, false)), (5, cpu(0.5, true))].into());
         graphics(&mut m, 8.0, &[(1, 300), (3, 100), (2, 0)].into());
         assert_eq!((m[&1].gpu, m[&2].gpu, m[&3].gpu), (6.0, 0.0, 2.0), "by GPU time");
         // A Mac that counts no energy.
         let b = [(1, own(3.0, 10.0, 7))].into();
-        assert_eq!(processor(&a, &b), [(1, cpu(1.0, true))].into());
+        assert_eq!(plain(processor(&a, &b)), [(1, cpu(1.0, true))].into());
     }
 
     #[test]

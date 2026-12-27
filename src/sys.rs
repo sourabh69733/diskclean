@@ -6,9 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 extern "C" {
     fn getuid() -> u32;
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
-    #[cfg(feature = "gui")]
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut std::ffi::c_void, size: i32) -> i32;
-    #[cfg(feature = "gui")]
     fn proc_pidpath(pid: i32, buffer: *mut u8, size: u32) -> i32;
     fn proc_listallpids(buffer: *mut u32, size: i32) -> i32;
     fn mach_timebase_info(out: *mut u32) -> i32;
@@ -78,6 +76,8 @@ pub struct Used {
     /// Bytes read from and written to the disk.
     pub read: u64,
     pub write: u64,
+    /// CPU time of everything it started that has quit, in ticks.
+    pub kids: u64,
 }
 
 /// None for processes of other users.
@@ -85,7 +85,7 @@ pub fn used(pid: u32) -> Option<Used> {
     let mut b = [0u64; 20];
     // SAFETY: flavor 2 writes one rusage_info_v2 (160 bytes) into the buffer.
     let r = unsafe { proc_pid_rusage(pid as i32, 2, b.as_mut_ptr()) };
-    (r == 0).then(|| Used { ticks: b[2] + b[3], mem: b[9], read: b[18], write: b[19] })
+    (r == 0).then(|| Used { ticks: b[2] + b[3], mem: b[9], read: b[18], write: b[19], kids: b[12] + b[13] })
 }
 
 /// CPU time a process has used so far, and when it started (both in kernel
@@ -187,7 +187,6 @@ pub fn parent_of(pid: u32) -> Option<(u32, String)> {
 }
 
 /// The program file of any process that still runs.
-#[cfg(feature = "gui")]
 pub fn path_of(pid: u32) -> Option<String> {
     let mut b = [0u8; 4096];
     // SAFETY: the kernel writes at most the given number of bytes.
@@ -316,7 +315,6 @@ pub fn books() -> std::collections::HashMap<u32, Books> {
 }
 
 /// The folder a process works in. None for processes of other users.
-#[cfg(feature = "gui")]
 pub fn folder_of(pid: u32) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     const PROC_PIDVNODEPATHINFO: i32 = 9;
