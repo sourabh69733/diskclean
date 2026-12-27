@@ -38,6 +38,7 @@ The icon is drawn by `assets/make_icon.py`.
 | `diskclean past --hours 24` | What happened: CPU, memory, battery, disk and which apps used the most |
 | `diskclean bar --install` | Menu bar item (CPU and free disk), started now and at every login |
 | `diskclean alerts` | Recent alerts; `alerts off`, `alerts on`, `alerts test` |
+| `diskclean why` | Why is it hot: the script, app or AI session behind the heat, and programs left behind |
 | `diskclean live` | Live dashboard: CPU, memory, battery, energy per app, network, Docker, disk |
 | `diskclean sys` | One plain-text snapshot of the same, with the top apps for each |
 
@@ -94,8 +95,8 @@ Virtual machines are named after the app that started them ("Docker VM",
 
 Shows CPU and free disk in the menu bar, for example `29% · 74G` (a ⚠ appears when
 memory pressure is critical, disk is under 30 GB or the battery drains while
-plugged in). Its menu lists CPU, memory, battery, disk and the busiest apps right
-now, and has Open diskclean, What happened today, and switches for recording,
+plugged in). Its menu lists CPU, memory, battery, disk and who makes the heat right
+now, says when something was left behind, and has Why is it hot, Open diskclean, What happened today, and switches for recording,
 alerts and starting at login. No window, no Dock icon; about 1% of one core.
 
 Opening the desktop app shows it too. It stays after you close the app, until you
@@ -186,6 +187,40 @@ make a lot of heat glow red.
 - Screen, memory and radios belong to no single app. They are in "screen and the rest".
 
 There is no temperature per app: the sensors only feel parts of the chip.
+
+## Why is it hot? (⌘Y)
+
+An app name says little: ten test browsers that a script opened look like your own Chrome. This
+page counts the energy of every process for whoever started it, for example:
+
+```
+Claude session in web                 2.4 W
+  ↳ node play.js                      2.1 W   12 test browsers opened
+macOS                                ≈0.9 W
+  ↳ fseventsd                        ≈0.4 W   Notes every change to files…
+Google Chrome                         0.3 W
+```
+
+- **Who started what:** the menu bar item notes every process as it starts, also those that live
+  for a blink, and remembers the parent after it has quit. Claude Code marks what it runs with
+  the number of its session, so even an old leftover can be traced back.
+- **Trouble:** programs that run on after what started them has quit, a script that opens browser
+  after browser, a program that keeps a whole core busy for ten minutes. An alert tells you when
+  leftovers cost much.
+- **Stop…** asks first, then sends a normal quit signal to exactly those processes.
+- **Last hour, 24 hours, 7 days:** the same from the record (`causes.tsv`, two weeks).
+
+```bash
+diskclean why               # now, with trouble
+diskclean why --hours 24
+diskclean why --stop 1      # stop the first one of the list, asks first
+```
+
+The AI gets the same through the `why_hot` tool. Watching takes about 1% of one core.
+
+Limits: ≈ marks an estimate, because macOS keeps the energy of its own processes private. The
+screen and the radios belong to no program. It knows the script, not what the code inside does.
+Only the names of programs, scripts and folders are kept, never the values of options.
 
 ## Battery, heat and memory blame
 
@@ -295,6 +330,7 @@ How it works: `diskclean mcp` is an MCP server with these tools.
 |---|---|
 | `status_now` | CPU, memory, battery, disk, busiest apps with their normal level, warnings |
 | `history` | any time range: heat, battery drain, disk change, busiest hours, alerts |
+| `why_hot` | who started what makes the heat, now or over a time; leftovers and stuck programs |
 | `blame` | battery % per app, extra watts per app, memory per app while tight |
 | `unusual` | what is far above this Mac's own normal (last 7 days) |
 | `disk_forecast` | use per day, days until 10 GB left, folders that grew |
@@ -313,6 +349,7 @@ runs one tool by hand.
 | Keys | What |
 |---|---|
 | ⌘1 … ⌘0 | Switch view (⌘9 is Ask AI, ⌘0 is City) |
+| ⌘Y | Why is it hot: who started what, what was left behind |
 | ⌘P | Pointers view; there, Space pauses the program and → runs one line |
 | ⌘F | Filter apps and processes by name |
 | Esc | Leave or clear the filter, close a popup, go up a folder in Browse |
