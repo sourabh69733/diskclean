@@ -42,7 +42,7 @@ impl Owned {
     fn string(s: &CStr) -> Option<Owned> {
         // SAFETY: a valid C string.
         let x = unsafe { CFStringCreateWithCString(std::ptr::null(), s.as_ptr(), UTF8) };
-        (!x.is_null()).then_some(Owned(x))
+        (!x.is_null()).then(|| Owned(x))
     }
 }
 
@@ -68,7 +68,7 @@ impl Iterator for Entry {
     fn next(&mut self) -> Option<Entry> {
         // SAFETY: an iterator we own; every entry it gives is ours.
         let e = unsafe { IOIteratorNext(self.0) };
-        (e != 0).then_some(Entry(e))
+        (e != 0).then(|| Entry(e))
     }
 }
 
@@ -76,13 +76,13 @@ impl Entry {
     fn get(&self, key: &Owned) -> Option<Owned> {
         // SAFETY: an entry we own and a CFString.
         let x = unsafe { IORegistryEntryCreateCFProperty(self.0, key.0, std::ptr::null(), 0) };
-        (!x.is_null()).then_some(Owned(x))
+        (!x.is_null()).then(|| Owned(x))
     }
 
     fn children(&self) -> Option<Entry> {
         let mut out = 0;
         // SAFETY: an entry we own; writes one iterator, which is ours.
-        (unsafe { IORegistryEntryGetChildIterator(self.0, c"IOService".as_ptr(), &mut out) } == 0 && out != 0).then_some(Entry(out))
+        (unsafe { IORegistryEntryGetChildIterator(self.0, c"IOService".as_ptr(), &mut out) } == 0 && out != 0).then(|| Entry(out))
     }
 }
 
@@ -92,7 +92,7 @@ fn services(class: &CStr) -> Option<Entry> {
     // SAFETY: the matching dictionary is released by the second call, which
     // writes one iterator that is ours.
     let r = unsafe { IOServiceGetMatchingServices(0, IOServiceMatching(class.as_ptr()), &mut out) };
-    (r == 0 && out != 0).then_some(Entry(out))
+    (r == 0 && out != 0).then(|| Entry(out))
 }
 
 /// `pid 430, WindowServer` -> 430.
@@ -143,6 +143,14 @@ mod tests {
     fn who_opened_it() {
         assert_eq!(pid("pid 430, WindowServer"), Some(430));
         assert_eq!(pid("WindowServer"), None);
+    }
+
+    #[test]
+    fn a_missing_entry_is_no_crash() {
+        let mut all = services(c"IOAccelerator").into_iter().flatten();
+        let key = Owned::string(c"no such thing").unwrap();
+        assert!(all.next().is_none_or(|e| e.get(&key).is_none()));
+        assert!(services(c"NoSuchClassAtAll").is_none_or(|mut s| s.next().is_none()));
     }
 
     #[test]

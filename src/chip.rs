@@ -45,7 +45,7 @@ struct Owned(Cf);
 
 impl Owned {
     fn new(x: Cf) -> Option<Owned> {
-        (!x.is_null()).then_some(Owned(x))
+        (!x.is_null()).then(|| Owned(x))
     }
 
     fn string(s: &str) -> Option<Owned> {
