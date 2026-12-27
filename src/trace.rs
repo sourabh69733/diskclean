@@ -250,10 +250,13 @@ fn own() -> Option<UnixListener> {
 
 /// Traces for as long as this program runs, whenever no other does.
 #[cfg(feature = "gui")]
-pub fn keep() {
-    sys::thread("trace", || loop {
-        watch();
-        std::thread::sleep(Duration::from_secs(30));
+pub fn keep(after: Duration) {
+    sys::thread("trace", move || {
+        std::thread::sleep(after);
+        loop {
+            watch();
+            std::thread::sleep(Duration::from_secs(30));
+        }
     });
 }
 
@@ -277,7 +280,7 @@ fn serve(l: UnixListener) {
             let _ = s.write_all(t.as_bytes());
         }
     });
-    let (mut from, mut filled) = (sys::now(), 0.0);
+    let (mut from, mut filled, mut warned) = (sys::now(), 0.0, None);
     loop {
         let before = Instant::now();
         t.run_for(LOOK, LOOK);
@@ -291,6 +294,14 @@ fn serve(l: UnixListener) {
         if let Ok(s) = serde_json::to_string(&r) {
             *text.lock().unwrap() = s;
         }
+        // At most one look at the alerts file in ten minutes.
+        if warned.is_none_or(|w: Instant| w.elapsed() > Duration::from_secs(600)) {
+            let a = alerts(&r);
+            if !a.is_empty() {
+                warned = Some(Instant::now());
+                record::send_alerts(r.time, a);
+            }
+        }
         // Somebody removed the socket: nobody can ask us any more.
         if before.elapsed() < LOOK * 4 && fs::metadata(socket()).map(|m| m.ino()).ok() != ours {
             let (secs, sums) = t.tree.take();
@@ -298,6 +309,15 @@ fn serve(l: UnixListener) {
             return;
         }
     }
+}
+
+/// Leftovers that cost something. Busy programs have an alert of their own.
+fn alerts(r: &Report) -> Vec<(String, i64, String)> {
+    r.findings
+        .iter()
+        .filter(|f| f.sort == cause::Sort::Left && (f.cores >= 0.3 || f.mem >= 1 << 30))
+        .map(|f| (format!("left:{}", f.text.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ')), 6 * 3600, format!("{} ({}). diskclean can stop it: Why hot?", f.text, crate::why::cost(f))))
+        .collect()
 }
 
 fn save(time: i64, secs: f64, sums: &Tallies) {
@@ -334,4 +354,43 @@ pub fn history(from: i64, to: i64, live: Option<&Report>) -> (f64, Vec<(cause::C
     let mut v: Vec<_> = m.into_iter().collect();
     v.sort_by(|a, b| b.1.joules.total_cmp(&a.1.joules));
     (secs, v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cause::Sort;
+    use std::process::Command;
+
+    /// The real kernel: a script starts another one and quits. That one lives
+    /// on, and starts programs that are too short to be seen.
+    #[test]
+    fn follows_real_processes() {
+        let dir = std::env::temp_dir().join(format!("diskclean-trace-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("first.sh"), "/bin/bash second.sh &\nsleep 0.3\n").unwrap();
+        // It ends by itself, whatever happens to this test.
+        let second = "echo $$ > pid; i=0; while [ $i -lt 40 ]; do /usr/bin/true; i=$((i+1)); done; while [ $SECONDS -lt 25 ]; do :; done\n";
+        fs::write(dir.join("second.sh"), second).unwrap();
+        let mut t = Tracer::open().unwrap();
+        let mut kid = Command::new("/bin/bash").arg("first.sh").current_dir(&dir).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while kid.try_wait().unwrap().is_none() && Instant::now() < end {
+            t.step(Duration::from_millis(50));
+        }
+        t.run_for(Duration::from_secs(2), Duration::from_millis(500));
+        let pid: u32 = fs::read_to_string(dir.join("pid")).unwrap().trim().parse().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let up = t.tree.names_up(pid);
+        // The test itself has parents too, so the job is not the script.
+        let r = t.report(0);
+        let n = r.now.iter().find(|n| n.stop.iter().any(|i| i.pid == pid)).cloned();
+        for i in n.iter().flat_map(|n| &n.stop).filter(|i| i.pid == pid) {
+            crate::why::stop(&[*i]);
+        }
+        assert_eq!(up[..2], ["bash second.sh", "bash first.sh"], "the first one has quit but is known");
+        let n = n.expect("the script has no cause");
+        assert!(n.starts >= 20 && n.cores > 0.1, "{} starts, {} cores", n.starts, n.cores);
+        assert!(r.findings.iter().all(|f| f.sort != Sort::Left || !f.text.contains("second.sh")), "too early to call it left behind");
+    }
 }

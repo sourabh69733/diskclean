@@ -117,12 +117,19 @@ pub fn label(path: &str, words: &[String], app: &str) -> (Kind, String) {
             return (Kind::Program, t.join(" "));
         }
     }
+    let tool = |name: &str, words: &[String]| {
+        let t: Vec<&str> = words.iter().map(String::as_str).take_while(|w| plain(w)).take(if name == "git" { 1 } else { 2 }).collect();
+        format!("{name} {}", t.join(" ")).trim().to_string()
+    };
     if let Some(r) = runner {
+        // "node /x/bin/npm run build", before npm gives itself a better name.
+        if let Some(t) = words.get(1).map(|w| base(w).trim_end_matches(".js").trim_end_matches("-cli")).filter(|t| TOOLS.contains(t) || *t == "npx") {
+            return (Kind::Program, tool(t, &words[2..]));
+        }
         return (Kind::Program, script(words).map_or(r.to_string(), |s| format!("{r} {s}")));
     }
     if TOOLS.contains(&called) {
-        let t: Vec<&str> = words.iter().skip(1).map(String::as_str).take_while(|w| plain(w)).take(if called == "git" { 1 } else { 2 }).collect();
-        return (Kind::Program, format!("{called} {}", t.join(" ")).trim().to_string());
+        return (Kind::Program, tool(called, &words[1..]));
     }
     if in_app {
         return (Kind::App, app.to_string());
@@ -453,6 +460,11 @@ impl Tree {
         v
     }
 
+    #[cfg(test)]
+    pub fn names_up(&self, pid: u32) -> Vec<String> {
+        self.here.get(&pid).map_or(Vec::new(), |i| self.chain(*i).iter().map(|i| self.nodes[i].label.clone()).collect())
+    }
+
     fn cause(&mut self, id: u64) -> Cause {
         if let Some(c) = &self.nodes[&id].cause {
             return c.clone();
@@ -662,7 +674,7 @@ impl Tree {
                     mem: e.mem,
                     stop: e.stop.clone(),
                 });
-            } else if e.starts >= 1200 {
+            } else if e.starts >= 1200 && e.cores >= 0.2 {
                 out.push(Finding {
                     sort: Sort::Again,
                     text: format!("{} started {} programs in 10 minutes", e.cause.text(), e.starts),
@@ -777,6 +789,9 @@ mod tests {
         assert_eq!(n("/opt/bin/node", "node|/w/node_modules/vite/bin/cli.js"), "node vite/cli.js");
         assert_eq!(n("/opt/bin/node", "node|-e|var password = 1"), "node (code in the command)");
         assert_eq!(n("/opt/bin/node", "npm run build --token secret|"), "npm run build");
+        assert_eq!(n("/opt/bin/node", "node|/opt/bin/npm|run|build|--token|secret"), "npm run build");
+        assert_eq!(n("/opt/bin/node", "node|/opt/lib/npm/bin/npx-cli.js|--yes|x"), "npx");
+        assert_eq!(n("/opt/bin/cargo", "cargo"), "cargo");
         assert_eq!(n("/opt/bin/node", "node|-r|./hook.js|run.js"), "node run.js", "its value is no script");
         assert_eq!(n("/x/Python.framework/Versions/3/Resources/Python.app/Contents/MacOS/Python", "python3|-m|pytest|-q"), "python -m pytest");
         assert_eq!(n("/opt/bin/node", "node"), "node");

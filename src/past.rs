@@ -54,10 +54,13 @@ pub fn parse_time(s: &str, now: i64) -> Option<i64> {
     if s == "now" {
         return Some(now);
     }
-    if let Some(n) = s.strip_suffix('h').or(s.strip_suffix("hours")).and_then(|n| n.trim().parse::<f64>().ok()) {
+    if let Some(n) = ["minutes", "minute", "mins", "min", "m"].iter().find_map(|u| s.strip_suffix(u)).and_then(|n| n.trim().parse::<f64>().ok()) {
+        return Some(now - (n * 60.0) as i64);
+    }
+    if let Some(n) = s.strip_suffix('h').or(s.strip_suffix("hours")).or(s.strip_suffix("hour")).and_then(|n| n.trim().parse::<f64>().ok()) {
         return Some(now - (n * 3600.0) as i64);
     }
-    if let Some(n) = s.strip_suffix('d').or(s.strip_suffix("days")).and_then(|n| n.trim().parse::<f64>().ok()) {
+    if let Some(n) = s.strip_suffix('d').or(s.strip_suffix("days")).or(s.strip_suffix("day")).and_then(|n| n.trim().parse::<f64>().ok()) {
         return Some(now - (n * 86400.0) as i64);
     }
     if let Ok(n) = s.parse::<i64>() {
@@ -345,6 +348,13 @@ pub fn run(raw: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_as_people_say_them() {
+        for (t, back) in [("1 hour ago", 3600), ("2 hours ago", 7200), ("30 min", 1800), ("45m", 2700), ("1 day ago", 86400), ("5 minutes ago", 300)] {
+            assert_eq!(parse_time(t, 2_000_000_000), Some(2_000_000_000 - back), "{t}");
+        }
+    }
 
     #[test]
     fn reads_times() {
