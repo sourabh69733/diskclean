@@ -462,7 +462,7 @@ fn check_alerts(now: i64) {
 }
 
 /// Notifies each alert unless alerts are off or it fired within its cooldown.
-fn send_alerts(now: i64, cands: Vec<(String, i64, String)>) {
+pub fn send_alerts(now: i64, cands: Vec<(String, i64, String)>) {
     if alerts_off_file().exists() || cands.is_empty() {
         return;
     }

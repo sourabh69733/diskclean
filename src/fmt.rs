@@ -84,6 +84,11 @@ pub fn ago(secs: i64) -> String {
     }
 }
 
+/// At most `n` letters.
+pub fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n - 1).collect::<String>() + "…" }
+}
+
 fn width(s: &str) -> usize {
     s.chars().count()
 }

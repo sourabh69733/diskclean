@@ -3,11 +3,10 @@
 
 use crate::fmt::gb;
 use crate::{monitor, record, sys};
-use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::System;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 use winit::application::ApplicationHandler;
@@ -18,6 +17,7 @@ use winit::window::WindowId;
 
 const LABEL: &str = "local.diskclean.bar";
 const TOP: usize = 5;
+const WHY: &str = "Why is it hot?…";
 
 #[derive(Clone, Debug, Default)]
 struct Stats {
@@ -28,7 +28,9 @@ struct Stats {
     pressure: i32,
     battery: Option<monitor::Battery>,
     disk_free: u64,
+    /// Who makes the heat: name and watts.
     top: Vec<(String, f32)>,
+    trouble: Option<String>,
 }
 
 enum Ev {
@@ -42,6 +44,19 @@ fn plist_file() -> PathBuf {
     sys::home().join(format!("Library/LaunchAgents/{LABEL}.plist"))
 }
 
+fn view_file() -> PathBuf {
+    record::data_dir().join("open-view")
+}
+
+/// The page a click in the menu asked for just now.
+pub fn wanted_view() -> Option<usize> {
+    let p = view_file();
+    let age = fs::metadata(&p).ok()?.modified().ok()?.elapsed().unwrap_or_default();
+    let v = fs::read_to_string(&p).ok()?.trim().parse().ok();
+    let _ = fs::remove_file(&p);
+    v.filter(|_| age < Duration::from_secs(20))
+}
+
 /// Collects forever, sending a fresh `Stats` every 5 s.
 fn collect(proxy: EventLoopProxy<Ev>) {
     let Ok(mut sys) = System::new() else { return };
@@ -49,7 +64,6 @@ fn collect(proxy: EventLoopProxy<Ev>) {
     sys.refresh_memory();
     st.mem_total = sys.total_memory();
     let mut ticks = record::cpu_ticks();
-    let kind = ProcessRefreshKind::nothing().with_cpu().with_exe(UpdateKind::OnlyIfNotSet);
     let mut n: u64 = 0;
     loop {
         // CPU from kernel ticks: nearly free.
@@ -65,19 +79,10 @@ fn collect(proxy: EventLoopProxy<Ev>) {
                 st.mem_used = v.app + v.wired + v.compressed;
             }
             st.pressure = monitor::pressure();
-            // Busiest apps over the last 10 s.
-            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-            let mut by: HashMap<String, f32> = HashMap::new();
-            for p in sys.processes().values() {
-                if p.thread_kind().is_some() {
-                    continue;
-                }
-                *by.entry(monitor::app_of(p.pid().as_u32(), &p.name().to_string_lossy(), p.exe())).or_default() += p.cpu_usage() / 100.0;
+            if let Some(r) = crate::trace::ask() {
+                st.top = r.now.iter().filter(|n| n.watts >= 0.05).take(TOP).map(|n| (n.cause.text(), n.watts)).collect();
+                st.trouble = r.findings.first().map(|f| f.text.clone());
             }
-            let mut v: Vec<(String, f32)> = by.into_iter().filter(|x| x.1 >= 0.05).collect();
-            v.sort_by(|a, b| b.1.total_cmp(&a.1));
-            v.truncate(TOP);
-            st.top = v;
         }
         if n % 3 == 0 {
             st.battery = monitor::battery();
@@ -101,6 +106,7 @@ struct Bar {
     bat: MenuItem,
     disk: MenuItem,
     top: Vec<MenuItem>,
+    why: MenuItem,
     open: MenuItem,
     history: MenuItem,
     ask: MenuItem,
@@ -122,6 +128,7 @@ impl Bar {
             bat: info("Battery …"),
             disk: info("Disk …"),
             top: (0..TOP).map(|_| info(" ")).collect(),
+            why: MenuItem::new(WHY, true, None),
             open: MenuItem::new(
                 "Open diskclean",
                 true,
@@ -143,7 +150,7 @@ impl Bar {
     fn build(&mut self) {
         let menu = Menu::new();
         let sep = PredefinedMenuItem::separator;
-        let busiest = MenuItem::new("Busiest apps now", false, None);
+        let busiest = MenuItem::new("Who makes the heat", false, None);
         let _ = menu.append(&self.cpu);
         let _ = menu.append(&self.mem);
         let _ = menu.append(&self.bat);
@@ -154,6 +161,7 @@ impl Bar {
             let _ = menu.append(t);
         }
         let _ = menu.append(&sep());
+        let _ = menu.append(&self.why);
         let _ = menu.append(&self.open);
         let _ = menu.append(&self.history);
         let _ = menu.append(&self.ask);
@@ -196,11 +204,12 @@ impl Bar {
         }
         for (i, item) in self.top.iter().enumerate() {
             item.set_text(match s.top.get(i) {
-                Some((a, c)) => format!("    {a}  ·  {c:.1} cores"),
+                Some((a, w)) => format!("    {}  ·  {w:.1} W", crate::fmt::clip(a, 60)),
                 None if i == 0 && self.started.elapsed() > Duration::from_secs(12) => "    nothing busy".to_string(),
                 None => " ".to_string(),
             });
         }
+        self.why.set_text(s.trouble.as_ref().map_or(WHY.to_string(), |t| format!("⚠ {}…", crate::fmt::clip(t, 60))));
         let warn = s.pressure >= 4 || (s.disk_free > 0 && s.disk_free < 30 << 30) || s.battery.as_ref().is_some_and(|b| b.on_ac && b.watts < -1.0);
         let free = if s.disk_free > 0 { format!(" · {:.0}G", s.disk_free as f64 / (1u64 << 30) as f64) } else { String::new() };
         let title = format!("{}{:.0}%{free}", if warn { "⚠ " } else { "" }, s.cpu);
@@ -210,7 +219,7 @@ impl Bar {
         // Debug hook: print what the menu shows.
         if std::env::var_os("DISKCLEAN_BAR_LOG").is_some() {
             println!("[{title}]");
-            for i in [&self.cpu, &self.mem, &self.bat, &self.disk].into_iter().chain(&self.top) {
+            for i in [&self.cpu, &self.mem, &self.bat, &self.disk].into_iter().chain(&self.top).chain([&self.why]) {
                 println!("  {}", i.text());
             }
         }
@@ -218,6 +227,10 @@ impl Bar {
 
     /// Opens diskclean.app (or focuses it when already open), else runs `diskclean app`.
     fn open_app(view: Option<&str>) {
+        // An open app does not see the environment below.
+        if let Some(v) = view {
+            let _ = fs::write(view_file(), v);
+        }
         let bundle = sys::app_bundle();
         let mut c = if bundle.exists() {
             let mut c = std::process::Command::new("open");
@@ -246,6 +259,8 @@ impl Bar {
             el.exit();
         } else if e.id == *self.open.id() {
             Bar::open_app(None);
+        } else if e.id == *self.why.id() {
+            Bar::open_app(Some("12"));
         } else if e.id == *self.ask.id() {
             Bar::open_app(Some("9"));
         } else if e.id == *self.history.id() {
@@ -270,7 +285,7 @@ impl ApplicationHandler<Ev> for Bar {
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
         if cause == StartCause::Init && self.tray.is_none() {
             self.build();
-            crate::trace::keep();
+            crate::trace::keep(Duration::ZERO);
             let p = self.proxy.clone();
             std::thread::spawn(move || {
                 set_background();
