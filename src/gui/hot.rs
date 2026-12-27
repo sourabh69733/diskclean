@@ -128,10 +128,10 @@ impl Gui {
             let groups = why::groups_now(&r.now);
             let all: f32 = r.now.iter().map(|n| n.watts).sum();
             card(ui, "", |ui| {
-                let top = groups.iter().find(|g| g.amount >= 0.1);
+                let top = groups.first().filter(|_| all >= 0.7);
                 ui.label(RichText::new(match top {
                     Some(g) => why::sentence(g, all as f64),
-                    None => "Nothing much. The Mac is calm.".into(),
+                    None => "Nothing much: programs are calm.".into(),
                 }).size(20.0).strong());
                 let load = slow.battery.as_ref().and_then(|b| b.load).map(|w| w as f32).filter(|w| *w > all);
                 muted(ui, match load {
@@ -223,7 +223,8 @@ impl Gui {
 impl Hot {
     fn list(&mut self, ui: &mut Ui, groups: &[Group], unit: impl Fn(f64) -> String, least: f64, stop: &mut Option<(String, Vec<Id>)>) {
         let most = groups.first().map_or(1.0, |g| g.amount).max(1e-6);
-        let color = |x: f64| warm((x / most) as f32 * 2.0);
+        // Watts mean something by themselves; the past only compares.
+        let color = |x: f64| warm(if self.hours == 0 { x as f32 } else { (x / most) as f32 * 2.0 });
         for g in groups.iter().filter(|g| g.amount >= least).take(20) {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
