@@ -209,17 +209,27 @@ Google Chrome                         0.3 W
   leftovers cost much.
 - **Stop…** asks first, then sends a normal quit signal to exactly those processes.
 - **Last hour, 24 hours, 7 days:** the same from the record (`causes.tsv`, two weeks).
+- **What it is for:** under each program that a Claude Code session started stands what Claude
+  called the command ("Run the sound checks again") and when. It comes from the session's own log
+  on this Mac; no AI is asked. If the session has quit or has done nothing for half an hour, it
+  says so: then the program may not be needed any more.
+- **Ask Claude** asks a copy of that session: why it runs, if it is still needed, if there is a
+  lighter way. You can follow up, then stop the program or leave it. The copy has no tools, so it
+  can only answer, and the session itself does not notice. It uses your Claude plan, more for a
+  long session, and only when you click. diskclean deletes such copies after a day.
 
 ```bash
 diskclean why               # now, with trouble
 diskclean why --hours 24
 diskclean why --stop 1      # stop the first one of the list, asks first
+diskclean ask --program 1234  # ask the Claude session that started this process
 ```
 
 The AI gets the same through the `why_hot` tool. Watching takes about 1% of one core.
 
 Limits: ≈ marks an estimate, because macOS keeps the energy of its own processes private. The
-screen and the radios belong to no program. It knows the script, not what the code inside does.
+screen and the radios belong to no program. It knows the script, not what the code inside does. The reason
+and Ask Claude are only for Claude Code sessions; "maybe" marks a reason that only fits by name.
 Only the names of programs, scripts and folders are kept, never the values of options.
 
 ## Battery, heat and memory blame
