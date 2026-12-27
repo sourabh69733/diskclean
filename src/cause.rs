@@ -332,6 +332,10 @@ impl Tree {
         self.here.get(&pid).is_some_and(|i| self.nodes[i].start == start)
     }
 
+    pub fn has(&self, pid: u32) -> bool {
+        self.here.contains_key(&pid)
+    }
+
     pub fn pids(&self) -> Vec<u32> {
         self.here.keys().copied().collect()
     }

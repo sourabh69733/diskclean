@@ -167,8 +167,12 @@ impl Tracer {
         let mut todo = vec![parent];
         while let Some(p) = todo.pop() {
             for pid in children(p) {
+                // Its end would have told us, and every look compares the start times.
+                if self.tree.has(pid) {
+                    continue;
+                }
                 let Some(l) = procs::one(pid) else { continue };
-                if self.tree.knows(pid, l.start) || !self.follow(pid) {
+                if !self.follow(pid) {
                     continue;
                 }
                 self.tree.add(facts(&l), now, true);
