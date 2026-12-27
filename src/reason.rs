@@ -75,9 +75,10 @@ fn stamp(s: &str) -> Option<f64> {
 /// The time a line of the log was written, without reading all of it.
 fn time_of(line: &[u8]) -> Option<f64> {
     // Text inside a message has its quotes escaped, so this is never part of one.
-    const KEY: &[u8] = b"\"timestamp\":\"";
-    let i = line.windows(KEY.len()).rposition(|w| w == KEY)? + KEY.len();
-    stamp(std::str::from_utf8(line.get(i..i + 24)?).ok()?)
+    const KEY: &str = "\"timestamp\":\"";
+    let line = std::str::from_utf8(line).ok()?;
+    let i = line.rfind(KEY)? + KEY.len();
+    stamp(line.get(i..i + 24)?)
 }
 
 /// The log rounds to a thousandth of a second.
@@ -151,11 +152,12 @@ fn find(text: &[u8], t: f64, name: &str) -> Option<(Order, bool)> {
     // Newer logs also note the moment a command really starts.
     let mut begun: HashMap<String, f64> = HashMap::new();
     for l in text.split(|c| *c == b'\n') {
-        let has = |w: &[u8]| l.windows(w.len()).any(|x| x == w);
-        if l.len() > 2 << 20 || l.first() != Some(&b'{') || !(has(b"\"assistant\"") || has(b"\"tool_result\"") || has(b"\"call-started\"")) {
+        // Most of a log is something else. Searching text is many times faster than reading it as JSON.
+        let Some(l) = Some(l).filter(|l| l.len() <= 2 << 20 && l.first() == Some(&b'{')).and_then(|l| std::str::from_utf8(l).ok()) else { continue };
+        if !(l.contains("\"type\":\"assistant\"") || l.contains("\"type\":\"tool_result\"") || l.contains("\"type\":\"call-started\"")) {
             continue;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(l) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
         let kind = v["type"].as_str().unwrap_or("");
         let Some(at) = v["timestamp"].as_str().and_then(stamp).filter(|_| matches!(kind, "assistant" | "user" | "call-started")) else { continue };
         if kind == "call-started" {
@@ -312,17 +314,17 @@ pub fn of(pid: u32, job: &str) -> Option<Reason> {
 pub struct Book(HashMap<Id, (Instant, Option<Reason>)>);
 
 impl Book {
-    /// The reason of a job, by its first process that Claude started.
+    /// The reason of a job, by its first process that a Claude session
+    /// started. Only that one is searched for: the others belong to the same
+    /// order, and a search reads megabytes.
     pub fn of(&mut self, ids: &[Id], job: &str) -> Option<Reason> {
-        ids.iter().take(8).find_map(|id| {
-            let old = self.0.get(id).filter(|x| x.0.elapsed() < Duration::from_secs(60));
-            if let Some((_, r)) = old {
-                return r.clone();
-            }
-            let r = procs::one(id.pid).filter(|l| l.start == id.start).and_then(|_| of(id.pid, job));
-            self.0.insert(*id, (Instant::now(), r.clone()));
-            r
-        })
+        let first = ids.iter().take(8).find(|i| procs::one(i.pid).is_some_and(|l| l.start == i.start) && session_of(i.pid).is_some())?;
+        if let Some((_, r)) = self.0.get(first).filter(|x| x.0.elapsed() < Duration::from_secs(60)) {
+            return r.clone();
+        }
+        let r = of(first.pid, job);
+        self.0.insert(*first, (Instant::now(), r.clone()));
+        r
     }
 
     /// For all of a report, by the first process of each job or finding.
