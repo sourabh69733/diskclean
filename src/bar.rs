@@ -270,6 +270,7 @@ impl ApplicationHandler<Ev> for Bar {
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
         if cause == StartCause::Init && self.tray.is_none() {
             self.build();
+            crate::trace::keep();
             let p = self.proxy.clone();
             std::thread::spawn(move || {
                 set_background();

@@ -2,6 +2,7 @@ mod ai;
 #[cfg(feature = "gui")]
 mod bar;
 mod blame;
+mod cause;
 mod brain;
 mod clean;
 mod cli;
@@ -39,8 +40,10 @@ mod report;
 mod scan;
 mod sys;
 mod sysreport;
+mod trace;
 mod tui;
 mod view;
+mod why;
 
 use std::process::ExitCode;
 
@@ -96,6 +99,11 @@ USAGE
                               (--force overrides, --yes skips the question).
   diskclean blame             Which apps used the battery, made heat and filled
                               memory. --days N (default 3) or --hours N.
+  diskclean why               Why is it hot right now, down to the script or AI session
+                              that started it, with programs left behind or stuck.
+      --hours N, --days N     the same over the last hours or days
+      --stop N                stop finding N of the list (asks first)
+      --watch                 watch here, if the menu bar item is not running
 
   diskclean ask QUESTION      Ask Claude or Codex about this Mac, e.g. why is it hot?
       --with claude|codex     which AI (default: `ai use`, else Claude, else Codex)
@@ -159,6 +167,7 @@ fn main() -> ExitCode {
         "alerts" => record::alerts(rest),
         "mcp" => mcp::run(rest),
         "blame" => blame::run(rest),
+        "why" | "w" => why::run(rest),
         "docker-guard" | "guard" => guard::run(rest),
         "ai" => ai::run(rest),
         "ask" => ai::ask_cmd(rest),
