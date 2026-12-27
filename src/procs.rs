@@ -137,10 +137,25 @@ pub fn words(pid: u32) -> (Vec<String>, Option<u32>) {
     (split_words(&b), session(&b))
 }
 
-/// Claude Code marks what it runs with its own process number. This is the
-/// only thing read from the environment, which may hold secrets.
+/// Claude Code marks what it runs with its own process number and the id of
+/// the session. These two are the only things read from the environment,
+/// which may hold secrets.
 fn session(b: &[u8]) -> Option<u32> {
-    b.split(|c| *c == 0).find_map(|w| w.strip_prefix(b"CLAUDE_PID=")).and_then(|n| std::str::from_utf8(n).ok()?.parse().ok())
+    marked(b, b"CLAUDE_PID=")?.parse().ok()
+}
+
+fn marked(b: &[u8], key: &[u8]) -> Option<String> {
+    b.split(|c| *c == 0).find_map(|w| w.strip_prefix(key)).map(|w| String::from_utf8_lossy(w).to_string())
+}
+
+/// The id of the Claude session that this is a command of, and the process
+/// number of that session.
+pub fn claude(pid: u32) -> Option<(String, Option<u32>)> {
+    let mut b = Vec::new();
+    if !ask(&[1, 49, pid as i32], &mut b) {
+        return None;
+    }
+    Some((marked(&b, b"CLAUDE_CODE_SESSION_ID=")?, session(&b)))
 }
 
 /// How many words, the program, some zeros, then the words. After them comes

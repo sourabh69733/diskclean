@@ -38,7 +38,7 @@ fn tools() -> Value {
     json!([
         {"name": "status_now", "description": "Live state of this Mac right now: CPU, memory and swap, battery, disk free, the busiest apps with their normal CPU, Docker, and warnings. Takes about 2 seconds.", "inputSchema": none},
         {"name": "history", "description": "What happened over a time range, from the recorder (one sample a minute): average and peak CPU, memory, battery used, disk free change, network, the apps that used most CPU (heat) and most CPU on battery (drain) compared with their normal, the busiest hours, and alerts. Use for questions like 'why was it hot at 3pm' or 'what drained the battery today'.", "inputSchema": range("24 hours ago")},
-        {"name": "why_hot", "description": "The root cause of heat and battery drain: energy of every process counted for whoever started it, e.g. 'node play.js' run by a 'Claude session' in folder 'web', with the test (headless) browsers it opened kept apart from the user's own browser. Also trouble found: programs left behind after what started them quit, the same thing opened again and again, a core kept busy for long. FIRST choice for 'why is it hot / draining / slow', 'which Claude session', 'what opens Chrome'. No arguments: now. With from (and to): sums over that time. To stop something the user opens Why hot? (Cmd-Y) in diskclean or runs `diskclean why --stop N`; you can not.", "inputSchema": range("now")},
+        {"name": "why_hot", "description": "The root cause of heat and battery drain: energy of every process counted for whoever started it, e.g. 'node play.js' run by a 'Claude session' in folder 'web', with the test (headless) browsers it opened kept apart from the user's own browser. Also trouble found: programs left behind after what started them quit, the same thing opened again and again, a core kept busy for long. For programs a Claude session started, 'claude_started_it_to' tells what for, from that session's log, and if the session still works. FIRST choice for 'why is it hot / draining / slow', 'which Claude session', 'what opens Chrome'. No arguments: now. With from (and to): sums over that time. To stop something the user opens Why hot? (Cmd-Y) in diskclean or runs `diskclean why --stop N`; you can not.", "inputSchema": range("now")},
         {"name": "blame", "description": "Who used the battery, made the heat and filled the memory over a time range: battery percent per app (an estimate from this Mac's own watts-per-core fit; includes screen/idle, macOS system processes and sleep), extra watts per app, and memory footprint per app including while memory pressure was high. Use for 'why does my battery drain', 'why is it hot', 'what eats my RAM'. Default: last 3 days.", "inputSchema": range("3 days ago")},
         {"name": "unusual", "description": "What is out of line with this Mac's own normal over the 7 days before: apps using far more CPU than usual or new heavy apps, total CPU, swap, battery drain.", "inputSchema": range("15 minutes ago")},
         {"name": "disk_forecast", "description": "Disk free now, change over a day and a week, how fast space is used (with and without cleanups), days until only 10 GB is left, and which watched folders grew or shrank in the last day and week.", "inputSchema": none},
@@ -303,6 +303,9 @@ fn why_hot(args: &Value) -> Result<Value, String> {
         }));
     }
     let (r, watched) = why::now(Duration::from_secs(3)).ok_or("could not watch the processes")?;
+    // What Claude called a command can hold any name.
+    let reasons = if names.hide { Default::default() } else { crate::reason::Book::default().all(&r) };
+    let told = |ids: &[crate::cause::Id]| ids.first().and_then(|i| reasons.get(i)).map(|w| json!({"purpose": w.what, "asked_at": stamp(w.at), "guess": w.unsure.then_some(true), "session_now": w.state(sys::now())}));
     Ok(json!({
         "time": stamp(r.time), "note": note,
         "limit": (!watched).then_some("The menu bar item is not running, so this was only a 3 second look: parents that have quit are unknown."),
@@ -310,8 +313,8 @@ fn why_hot(args: &Value) -> Result<Value, String> {
         "by_cause": r.now.iter().filter(|n| n.watts >= 0.02 || n.browser_starts > 0 || n.mem > 1 << 30).take(25).map(|n| json!({
             "started_by": n.cause.owner, "folder": names.folder(&n.cause.folder), "what": names.job(&n.cause), "watts": r2(n.watts), "cores": r2(n.cores), "memory": size(n.mem),
             "processes": n.procs, "test_browsers_open": some(n.test_browsers), "test_browsers_opened_last_10_min": some(n.browser_starts), "programs_started_last_10_min": some(n.starts),
-            "about": crate::cause::about(&n.cause.job)})).collect::<Vec<_>>(),
-        "trouble": r.findings.iter().map(|f| json!({"what": names.finding(f), "cost": why::cost(f), "can_be_stopped": !f.stop.is_empty()})).collect::<Vec<_>>(),
+            "about": crate::cause::about(&n.cause.job), "claude_started_it_to": told(&n.stop)})).collect::<Vec<_>>(),
+        "trouble": r.findings.iter().map(|f| json!({"what": names.finding(f), "cost": why::cost(f), "can_be_stopped": !f.stop.is_empty(), "claude_started_it_to": told(&f.stop)})).collect::<Vec<_>>(),
     }))
 }
 

@@ -250,14 +250,69 @@ fn backend_key(b: Backend) -> &'static str {
 /// tool it uses, then the answer. With `resume`, it continues that
 /// conversation, so follow-ups like "and yesterday?" make sense.
 pub fn ask(question: &str, choice: &str, resume: Option<&str>) -> Result<(), String> {
+    talk(question, choice, resume.map_or(Talk::New, Talk::Go))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Talk<'a> {
+    New,
+    /// On with a conversation about this Mac.
+    Go(&'a str),
+    /// A copy of a session the user works with, to ask about its programs.
+    Copy(&'a str),
+    /// On with such a copy.
+    CopyGo(&'a str),
+}
+
+/// Asks the Claude session that started this program why it runs. The answer
+/// comes from a copy without any tools: the session itself does not notice,
+/// and the copy can not do anything.
+fn ask_program(pid: u32, question: &str) -> Result<(), String> {
+    let l = crate::procs::one(pid).ok_or(format!("process {pid} does not run any more"))?;
+    let (report, _) = crate::why::now(std::time::Duration::from_secs(3)).ok_or("could not watch the processes")?;
+    let now = report.now.iter().find(|n| n.stop.iter().any(|i| i.pid == pid && i.start == l.start));
+    let r = crate::reason::of(pid, now.map_or("", |n| &n.cause.job)).ok_or("no Claude session on this Mac tells about this program")?;
+    let cause = now.map_or_else(|| crate::cause::Cause { owner: String::new(), job: l.name(), folder: String::new() }, |n| n.cause.clone());
+    let cost = now.map_or(String::new(), |n| {
+        let more = crate::why::starts(n.browser_starts, n.starts);
+        format!("It takes {:.1} W, {:.1} CPU cores and {} of memory{}.", n.watts, n.cores, size(n.mem), if more.is_empty() { String::new() } else { format!(", with {more} in the last 10 minutes") })
+    });
+    let mut q = crate::reason::question(&cause, &r, &cost, sys::now() - l.start.0);
+    if !question.trim().is_empty() {
+        q = format!("{q}\n\nThe user also asks: {question}");
+    }
+    talk(&q, "claude", Talk::Copy(&r.session))
+}
+
+fn talk(question: &str, choice: &str, how: Talk) -> Result<(), String> {
     let (backend, bin) = pick(choice)?;
+    let resume = match how {
+        Talk::Go(id) => Some(id),
+        _ => None,
+    };
+    let copy = matches!(how, Talk::Copy(_) | Talk::CopyGo(_));
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.display().to_string();
     let dir = crate::record::data_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    println!("{}", dim(&format!("{} {}…", if resume.is_some() { "Following up with" } else { "Asking" }, backend.name())));
+    println!("{}", dim(&match how {
+        Talk::New => format!("Asking {}…", backend.name()),
+        Talk::Copy(_) => "Asking a copy of that Claude session…".into(),
+        _ => format!("Following up with {}…", backend.name()),
+    }));
     let mut cmd = clean_cmd(&bin);
     cmd.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     match backend {
+        Backend::Claude if copy => {
+            // No tools, no hooks, no servers: it can only answer. The log of the
+            // copy goes to our folder, not to the user's project.
+            cmd.args(["-p", question, "--safe-mode", "--tools", "", "--strict-mcp-config", "--model", "sonnet", "--output-format", "stream-json", "--verbose"]);
+            match how {
+                Talk::Copy(id) => cmd.args(["--resume", id, "--fork-session"]),
+                Talk::CopyGo(id) => cmd.args(["--resume", id]),
+                _ => unreachable!(),
+            };
+        }
+        Backend::Codex if copy => return Err("only Claude can be asked about its sessions".into()),
         Backend::Claude => {
             let cfg = json!({"mcpServers": {"diskclean": {"command": exe, "args": ["mcp"]}}}).to_string();
             cmd.args(["-p", question, "--mcp-config", &cfg, "--strict-mcp-config", "--allowedTools", "mcp__diskclean", "--tools", ""])
@@ -329,7 +384,10 @@ pub fn ask(question: &str, choice: &str, resume: Option<&str>) -> Result<(), Str
         (Some(a), _) if !a.trim().is_empty() => {
             println!("\n{}", a.trim());
             if let Some(id) = session {
-                let _ = fs::write(session_file(), json!({"backend": backend_key(backend), "id": id}).to_string());
+                // `ask --continue` goes on about this Mac, not with a copy.
+                if !copy {
+                    let _ = fs::write(session_file(), json!({"backend": backend_key(backend), "id": id}).to_string());
+                }
                 // The app reads this to send follow-ups to this conversation.
                 if std::env::var_os("DISKCLEAN_ASK_IDS").is_some() {
                     println!("\u{1e}session {} {id}", backend_key(backend));
@@ -346,10 +404,16 @@ pub fn ask(question: &str, choice: &str, resume: Option<&str>) -> Result<(), Str
 }
 
 pub fn ask_cmd(raw: &[String]) -> Result<(), String> {
-    let a = Args::parse(raw, &["--with", "--resume"], &["--no-color", "--continue", "-c"])?;
+    let a = Args::parse(raw, &["--with", "--resume", "--program", "--copy"], &["--no-color", "--continue", "-c"])?;
     let q = a.pos.join(" ");
+    if a.get("--program").is_some() {
+        return ask_program(a.num("--program", 0)? as u32, &q);
+    }
     if q.trim().is_empty() {
-        return Err("usage: diskclean ask \"why is my laptop hot?\" [--with claude|codex] [--continue]".into());
+        return Err("usage: diskclean ask \"why is my laptop hot?\" [--with claude|codex] [--continue], or: diskclean ask --program PID".into());
+    }
+    if let Some(id) = a.get("--copy") {
+        return talk(&q, "claude", Talk::CopyGo(id));
     }
     let with = a.get("--with").map(str::to_lowercase);
     // A follow-up goes to the AI that holds the conversation.

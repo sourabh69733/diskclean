@@ -4,6 +4,7 @@ use crate::cause::{Cause, Finding, Id, Now, Report, Tally, MACOS, QUIT, SERVICE}
 use crate::cli::Args;
 use crate::fmt::*;
 use crate::past::span;
+use crate::reason::{Book, Reason};
 use crate::{procs, sys, trace};
 use std::time::Duration;
 
@@ -138,7 +139,15 @@ pub fn sentence(g: &Group, all: f64) -> String {
     format!("{} {}: {:.0}% of the heat{top}", if part(g.amount) >= 50.0 { "Mostly" } else { "Most by" }, g.name, part(g.amount))
 }
 
+/// "Run the sound checks again (asked 14:02), its session has quit".
+pub fn told(r: &Reason) -> String {
+    let state = r.state(sys::now()).map_or(String::new(), |s| format!(", {s}"));
+    format!("{}{} (asked {}){state}", if r.unsure { "maybe " } else { "" }, r.what, crate::past::clock(r.at))
+}
+
 fn print_now(r: &Report, watched: bool) {
+    let reasons = Book::default().all(r);
+    let why = |ids: &[Id]| ids.first().and_then(|i| reasons.get(i));
     let watts: f32 = r.now.iter().map(|n| n.watts).sum();
     println!("{}  {watts:.1} W by programs (screen and radio not counted)", bold("Hot now"));
     for n in r.now.iter().filter(|n| n.watts >= 0.03).take(12) {
@@ -152,6 +161,9 @@ fn print_now(r: &Report, watched: bool) {
             n.cause.text(),
             if more.is_empty() { String::new() } else { dim(&format!("  ({more} in 10 min)")) }
         );
+        if let Some(w) = why(&n.stop) {
+            println!("  {}{}", pad("", 10), dim(&format!("why: {}  [{}]", told(w), w.pid)));
+        }
     }
     println!();
     if r.findings.is_empty() {
@@ -161,10 +173,16 @@ fn print_now(r: &Report, watched: bool) {
         for (i, f) in r.findings.iter().enumerate() {
             println!("  {}. {}  {}", i + 1, yellow(&f.text), dim(&cost(f)));
             println!("     {}", dim(&f.detail));
+            if let Some(w) = why(&f.stop) {
+                println!("     {}", dim(&format!("why: {}  [{}]", told(w), w.pid)));
+            }
         }
         if r.findings.iter().any(|f| !f.stop.is_empty()) {
             println!("  {}", dim("diskclean why --stop N stops one of them (asks first)."));
         }
+    }
+    if !reasons.is_empty() {
+        println!("\n{}", dim("why: from Claude's own log on this Mac. `diskclean ask --program NUMBER` with the number in [ ] asks the session that started it."));
     }
     if !watched {
         println!("\n{}", dim("The menu bar item is not running, so this was only a short look: no history, and nothing known about parents that have quit. `diskclean bar` or the app starts it."));

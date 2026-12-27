@@ -4,7 +4,8 @@
 use super::*;
 use crate::cause::{self, Finding, Id, Report, Sort};
 use crate::why::{self, Group, Part};
-use std::collections::HashSet;
+use crate::reason::{Book, Reason};
+use std::collections::{HashMap, HashSet};
 
 const RANGES: [(i64, &str); 4] = [(0, "Now"), (1, "Last hour"), (24, "24 hours"), (168, "7 days")];
 /// Between two looks at the tracer.
@@ -16,6 +17,9 @@ struct Data {
     /// False: only a short look of our own, nobody watches all the time.
     watched: bool,
     past: Option<(i64, f64, Vec<Group>)>,
+    /// Why Claude started a job, by its first process.
+    reasons: HashMap<Id, Reason>,
+    book: Book,
 }
 
 pub struct Hot {
@@ -24,7 +28,7 @@ pub struct Hot {
     busy: Arc<AtomicBool>,
     asked: Option<(Instant, i64)>,
     /// What to stop after a yes: its name, and the processes.
-    confirm: Option<(String, Vec<Id>)>,
+    pub(super) confirm: Option<(String, Vec<Id>)>,
     /// What came of the last stop.
     done: Option<(Instant, String)>,
     /// Groups that show all their parts.
@@ -63,8 +67,12 @@ impl Hot {
                 let (secs, list) = crate::trace::history(now - hours * 3600, now + 1, r.as_ref().filter(|r| r.1).map(|r| &r.0));
                 (hours, secs, why::groups_past(&list))
             });
+            // Reading logs may take a moment: not while the page waits for the lock.
+            let mut book = std::mem::take(&mut data.lock().unwrap().book);
+            let reasons = r.as_ref().map(|r| book.all(&r.0)).unwrap_or_default();
             {
                 let mut d = data.lock().unwrap();
+                (d.book, d.reasons) = (book, reasons);
                 (d.watched, d.now) = r.map_or((false, None), |(r, w)| (w, Some(r)));
                 if past.is_some() {
                     d.past = past;
@@ -124,6 +132,8 @@ impl Gui {
             ui.add_space(10.0);
         }
         let mut stop: Option<(String, Vec<Id>)> = None;
+        let mut ask: Option<(String, u32, Vec<Id>)> = None;
+        let busy = self.ask.busy();
         if self.hot.hours == 0 {
             let groups = why::groups_now(&r.now);
             let all: f32 = r.now.iter().map(|n| n.watts).sum();
@@ -151,11 +161,20 @@ impl Gui {
                             if !f.stop.is_empty() && ui.add(egui::Button::new(RichText::new("Stop…").color(Color32::WHITE)).fill(Color32::from_rgb(150, 50, 55))).clicked() {
                                 stop = Some((f.text.clone(), f.stop.clone()));
                             }
+                            let why = f.stop.first().and_then(|i| data.reasons.get(i));
+                            if let Some(w) = why {
+                                if ask_button(ui, busy) {
+                                    ask = Some((f.text.clone(), w.pid, f.stop.clone()));
+                                }
+                            }
                             ui.label(RichText::new(why::cost(f)).color(hue(f)).strong());
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.vertical(|ui| {
                                     ui.add(egui::Label::new(RichText::new(&f.text).strong()).truncate()).on_hover_text(&f.text);
                                     ui.add(egui::Label::new(RichText::new(&f.detail).color(MUTED)).truncate()).on_hover_text(&f.detail);
+                                    if let Some(w) = why {
+                                        reason(ui, w);
+                                    }
                                 });
                             });
                         });
@@ -167,7 +186,7 @@ impl Gui {
             card(ui, "WHO MAKES THE HEAT", |ui| {
                 muted(ui, "Each program counts for the one that started it, also when that one has quit. ≈ is an estimate.");
                 ui.add_space(6.0);
-                self.hot.list(ui, &groups, |x| format!("{x:.2} W"), 0.03, &mut stop);
+                self.hot.list(ui, &groups, |x| format!("{x:.2} W"), 0.03, &data.reasons, busy, &mut stop, &mut ask);
             });
         } else {
             match data.past.as_ref().filter(|p| p.0 == self.hot.hours) {
@@ -185,13 +204,18 @@ impl Gui {
                     });
                     ui.add_space(10.0);
                     card(ui, "WHO MADE THE HEAT", |ui| {
-                        self.hot.list(ui, groups, view::energy, all * 0.005, &mut stop);
+                        self.hot.list(ui, groups, view::energy, all * 0.005, &HashMap::new(), busy, &mut stop, &mut ask);
                     });
                 }
             }
         }
         if stop.is_some() {
             self.hot.confirm = stop;
+        }
+        drop(data);
+        if let Some((name, pid, ids)) = ask {
+            self.ask.program(&name, pid, ids);
+            self.set_view(View::Ask);
         }
     }
 
@@ -220,8 +244,32 @@ impl Gui {
     }
 }
 
+fn ask_button(ui: &mut Ui, busy: bool) -> bool {
+    ui.add_enabled(!busy, egui::Button::new("Ask Claude").small())
+        .on_hover_text("Asks a copy of the session that started it: why, is it still needed, is there a lighter way. The session itself is not disturbed. Uses your Claude plan, more for a long session.")
+        .clicked()
+}
+
+/// "Run the sound checks again · asked 14:02", yellow if nobody may need it.
+fn reason(ui: &mut Ui, w: &Reason) {
+    let state = w.state(sys::now());
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(s) = &state {
+                ui.label(RichText::new(s).size(12.0).color(YELLOW));
+            }
+            muted(ui, format!("asked {}", crate::past::clock(w.at)));
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let more = if w.said.is_empty() { w.what.clone() } else { format!("{}\n\nClaude said before: {}", w.what, w.said.chars().take(600).collect::<String>()) };
+                ui.add(egui::Label::new(RichText::new(format!("{}“{}”", if w.unsure { "maybe " } else { "" }, w.what)).size(12.5).color(ACCENT)).truncate()).on_hover_text(more);
+            });
+        });
+    });
+}
+
 impl Hot {
-    fn list(&mut self, ui: &mut Ui, groups: &[Group], unit: impl Fn(f64) -> String, least: f64, stop: &mut Option<(String, Vec<Id>)>) {
+    #[allow(clippy::too_many_arguments)]
+    fn list(&mut self, ui: &mut Ui, groups: &[Group], unit: impl Fn(f64) -> String, least: f64, reasons: &HashMap<Id, Reason>, busy: bool, stop: &mut Option<(String, Vec<Id>)>, ask: &mut Option<(String, u32, Vec<Id>)>) {
         let most = groups.first().map_or(1.0, |g| g.amount).max(1e-6);
         // Watts mean something by themselves; the past only compares.
         let color = |x: f64| warm(if self.hours == 0 { x as f32 } else { (x / most) as f32 * 2.0 });
@@ -240,12 +288,18 @@ impl Hot {
             let seen: Vec<&Part> = g.parts.iter().filter(|p| all || p.amount >= least || p.many).collect();
             let shown = if all { seen.len() } else { seen.len().min(4) };
             for p in &seen[..shown] {
+                let why = p.stop.first().and_then(|i| reasons.get(i));
                 ui.horizontal(|ui| {
                     ui.add_space(14.0);
                     ui.label(RichText::new("↳").color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !p.stop.is_empty() && ui.small_button("Stop…").clicked() {
                             *stop = Some((format!("{} · {}", p.name, g.name), p.stop.clone()));
+                        }
+                        if let Some(w) = why {
+                            if ask_button(ui, busy) {
+                                *ask = Some((format!("{} · {}", p.name, g.name), w.pid, p.stop.clone()));
+                            }
                         }
                         ui.label(format!("{}{}", why::guessed(p.guess, p.amount), unit(p.amount)));
                         ui.label(RichText::new(&p.note).color(if p.many { YELLOW } else { MUTED }));
@@ -257,6 +311,12 @@ impl Hot {
                         });
                     });
                 });
+                if let Some(w) = why {
+                    ui.horizontal(|ui| {
+                        ui.add_space(34.0);
+                        reason(ui, w);
+                    });
+                }
             }
             if g.parts.len() > shown || all && g.parts.len() > 4 {
                 ui.horizontal(|ui| {

@@ -31,6 +31,23 @@ pub(super) struct Ask {
 struct Turn {
     q: String,
     job: Job,
+    /// A copy of the session that started this program was asked: its name,
+    /// and what to stop.
+    about: Option<(String, Vec<crate::cause::Id>)>,
+}
+
+impl Ask {
+    /// Asks the Claude session that started a program about it.
+    pub fn program(&mut self, name: &str, pid: u32, stop: Vec<crate::cause::Id>) {
+        self.turns.clear();
+        let args = vec!["ask".into(), "--program".into(), pid.to_string()];
+        self.turns.push(Turn { q: format!("{name}: why does it run, and is it still needed?"), job: stream("Ask", args), about: Some((name.to_string(), stop)) });
+        self.scroll = true;
+    }
+
+    pub fn busy(&self) -> bool {
+        self.turns.last().is_some_and(|t| !t.job.done.load(Relaxed))
+    }
 }
 
 /// (backend, session id) that `diskclean ask` printed for a finished turn.
@@ -95,7 +112,7 @@ impl Gui {
         if self.ask.clients.is_none() {
             self.ask.clients = Some(ai::clients_state());
         }
-        let busy = self.ask.turns.last().is_some_and(|t| !t.job.done.load(Relaxed));
+        let busy = self.ask.busy();
         let talking = !self.ask.turns.is_empty();
         let mut go = false;
         let mut fresh = false;
@@ -154,20 +171,23 @@ impl Gui {
             // Follow up in the same conversation if the picked AI holds it.
             let with = self.ask.with.clone();
             let follow = self.ask.turns.iter().rev().find_map(session_of).filter(|(b, _)| with == "auto" || with == *b);
+            let about = follow.as_ref().and(self.ask.turns.last()).and_then(|t| t.about.clone());
             let args: Vec<String> = match follow {
+                Some((_, id)) if about.is_some() => vec!["ask".into(), "--copy".into(), id, q.clone()],
                 Some((b, id)) => vec!["ask".into(), "--with".into(), b, "--resume".into(), id, q.clone()],
                 None => {
                     self.ask.turns.clear();
                     vec!["ask".into(), "--with".into(), with, q.clone()]
                 }
             };
-            self.ask.turns.push(Turn { q, job: stream("Ask", args) });
+            self.ask.turns.push(Turn { q, job: stream("Ask", args), about });
             self.ask.question.clear();
             self.ask.scroll = true;
         }
         ui.add_space(10.0);
         let last = self.ask.turns.len().saturating_sub(1);
         let mut running = false;
+        let mut stop = None;
         for (i, t) in self.ask.turns.iter().enumerate() {
             let done = t.job.done.load(Relaxed);
             running |= !done;
@@ -196,11 +216,26 @@ impl Gui {
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(RichText::new(body.trim()).size(15.0).color(TEXT)).wrap().selectable(true));
                 }
+                if let Some((name, ids)) = t.about.as_ref().filter(|_| done && i == last) {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let still = ids.iter().any(|x| crate::procs::one(x.pid).is_some_and(|l| l.start == x.start));
+                        if !still {
+                            muted(ui, "It has quit by now.");
+                        } else if ui.add(egui::Button::new(RichText::new("Stop it…").color(Color32::WHITE)).fill(Color32::from_rgb(150, 50, 55))).clicked() {
+                            stop = Some((name.clone(), ids.clone()));
+                        }
+                        muted(ui, "This is what a copy of the session thinks. The session itself was not disturbed.");
+                    });
+                }
             });
             if i == last && std::mem::take(&mut self.ask.scroll) {
                 ui.scroll_to_cursor(Some(egui::Align::Center));
             }
             ui.add_space(8.0);
+        }
+        if stop.is_some() {
+            self.hot.confirm = stop;
         }
         if running {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
