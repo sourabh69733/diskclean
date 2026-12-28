@@ -33,6 +33,7 @@ mod procs;
 mod registry;
 mod mcp;
 mod monitor;
+mod parts;
 mod past;
 mod paths;
 mod reason;

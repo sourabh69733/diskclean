@@ -262,6 +262,9 @@ pub struct Now {
     pub browser_starts: u32,
     /// All processes of this job, to stop it. Empty for apps, sessions and macOS.
     pub stop: Vec<Id>,
+    /// All its processes, to look at them.
+    #[serde(default)]
+    pub ids: Vec<Id>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -579,6 +582,7 @@ impl Tree {
         let ids: Vec<u64> = self.here.values().copied().collect();
         let mut by: HashMap<Cause, Now> = HashMap::new();
         let mut stop: HashMap<Cause, Vec<u64>> = HashMap::new();
+        let mut every: HashMap<Cause, Vec<u64>> = HashMap::new();
         let secs: f64 = self.looks.iter().map(|l| l.0).sum::<f64>().max(0.1);
         for id in &ids {
             let c = self.cause(*id);
@@ -587,6 +591,7 @@ impl Tree {
             e.procs += 1;
             e.mem += n.mem;
             e.test_browsers += (n.kind == Kind::TestBrowser) as u32;
+            every.entry(c.clone()).or_default().push(*id);
             if c.owner != MACOS && c.owner != SERVICE && !c.job.is_empty() && !matches!(n.kind, Kind::Session | Kind::System) {
                 stop.entry(c).or_default().push(*id);
             }
@@ -607,6 +612,7 @@ impl Tree {
             .into_iter()
             .map(|(c, mut e)| {
                 e.stop = stop.get(&c).map_or(Vec::new(), |s| self.names(s));
+                e.ids = every.get(&c).map_or(Vec::new(), |s| self.names(s));
                 e.cause = c;
                 e
             })

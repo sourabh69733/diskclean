@@ -62,7 +62,7 @@ fn services() -> HashSet<u32> {
     out.lines().filter(|l| !l.contains("\tapplication.")).filter_map(|l| l.split('\t').next()?.parse().ok()).collect()
 }
 
-fn facts(l: &procs::Line) -> Facts {
+pub fn facts(l: &procs::Line) -> Facts {
     let path = sys::path_of(l.pid).unwrap_or_default();
     let name = path.rsplit('/').next().filter(|n| !n.is_empty()).map_or_else(|| l.name(), str::to_string);
     let app = monitor::app_of(l.pid, &name, Some(std::path::Path::new(&path)));

@@ -17,6 +17,7 @@ mod pointers;
 mod stage;
 mod town;
 mod ask;
+mod talk;
 pub use keys::global_key;
 
 use crate::fmt::{dur, gb, rate, size};
@@ -509,7 +510,7 @@ fn save_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<()> {
 // ---------------------------------------------------------------- app
 
 impl eframe::App for Gui {
-    /// Test hook: with DISKCLEAN_SHOT, DISKCLEAN_INPUT="x,y;@x,y;esc;Space" sends one
+    /// Test hook: with DISKCLEAN_SHOT, DISKCLEAN_INPUT="x,y;@x,y;esc;Space;text:hi" sends one
     /// step every 1.5 s from second 3: a click, only a hover (@), a key by
     /// name, or "key" for a space bar event through macOS.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -520,6 +521,10 @@ impl eframe::App for Gui {
         self.shot_step += 1;
         if let Some(key) = if step == "esc" { Some(egui::Key::Escape) } else { egui::Key::from_name(step) } {
             raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            return;
+        }
+        if let Some(t) = step.strip_prefix("text:") {
+            raw.events.push(egui::Event::Text(t.to_string()));
             return;
         }
         // A real macOS key event, for the journey.
@@ -1758,6 +1763,7 @@ impl Gui {
         self.explorer_modal(ctx);
         self.cleaner_modal(ctx);
         self.images_modal(ctx);
+        self.talk_modal(ctx);
         self.hot_modal(ctx);
         if self.reload_images && self.job.as_ref().is_none_or(|j| j.done.load(Relaxed)) {
             self.reload_images = false;

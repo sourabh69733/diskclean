@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::cause::{self, Finding, Id, Report, Sort};
+use crate::parts::Target;
 use crate::why::{self, Group, Part};
 use crate::reason::{Book, Reason};
 use std::collections::{HashMap, HashSet};
@@ -29,6 +30,8 @@ pub struct Hot {
     asked: Option<(Instant, i64)>,
     /// What to stop after a yes: its name, and the processes.
     pub(super) confirm: Option<(String, Vec<Id>)>,
+    /// The window that explains one program.
+    pub(super) talk: Option<super::talk::Talk>,
     /// What came of the last stop.
     done: Option<(Instant, String)>,
     /// Groups that show all their parts.
@@ -39,13 +42,13 @@ impl Default for Hot {
     fn default() -> Hot {
         // Test hook: DISKCLEAN_HOURS=24 opens that range.
         let hours = std::env::var("DISKCLEAN_HOURS").ok().and_then(|h| h.parse().ok()).unwrap_or(0);
-        Hot { hours, data: Default::default(), busy: Default::default(), asked: None, confirm: None, done: None, open: HashSet::new() }
+        Hot { hours, data: Default::default(), busy: Default::default(), asked: None, confirm: None, talk: None, done: None, open: HashSet::new() }
     }
 }
 
 impl Hot {
     pub fn open_modal(&self) -> bool {
-        self.confirm.is_some()
+        self.confirm.is_some() || self.talk.is_some()
     }
 
     pub fn reload(&mut self) {
@@ -132,8 +135,7 @@ impl Gui {
             ui.add_space(10.0);
         }
         let mut stop: Option<(String, Vec<Id>)> = None;
-        let mut ask: Option<(String, u32, Vec<Id>)> = None;
-        let busy = self.ask.busy();
+        let mut ask: Option<(String, Target)> = None;
         if self.hot.hours == 0 {
             let groups = why::groups_now(&r.now);
             let all: f32 = r.now.iter().map(|n| n.watts).sum();
@@ -162,10 +164,11 @@ impl Gui {
                                 stop = Some((f.text.clone(), f.stop.clone()));
                             }
                             let why = f.stop.first().and_then(|i| data.reasons.get(i));
-                            if let Some(w) = why {
-                                if ask_button(ui, busy) {
-                                    ask = Some((f.text.clone(), w.pid, f.stop.clone()));
-                                }
+                            // The program it is about, or only what was left behind.
+                            let n = f.stop.first().and_then(|i| r.now.iter().find(|n| n.ids.contains(i) || n.stop.contains(i)));
+                            if (n.is_some() || !f.stop.is_empty()) && ask_button(ui, why.is_some()) {
+                                let t = n.map(Target::new).filter(|_| f.sort != Sort::Left).unwrap_or_else(|| Target { cause: cause::Cause { job: f.text.clone(), ..Default::default() }, ids: f.stop.clone(), stop: f.stop.clone(), cores: f.cores, mem: f.mem, ..Target::default() });
+                                ask = Some((f.text.clone(), Target { trouble: format!("{}. {}", f.text, f.detail), reason: why.cloned(), ..t }));
                             }
                             ui.label(RichText::new(why::cost(f)).color(hue(f)).strong());
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -186,7 +189,7 @@ impl Gui {
             card(ui, "WHO MAKES THE HEAT", |ui| {
                 muted(ui, "Each program counts for the one that started it, also when that one has quit. ≈ is an estimate.");
                 ui.add_space(6.0);
-                self.hot.list(ui, &groups, |x| format!("{x:.2} W"), 0.03, &data.reasons, busy, &mut stop, &mut ask);
+                self.hot.list(ui, &groups, |x| format!("{x:.2} W"), 0.03, &data.reasons, &mut stop, &mut ask);
             });
         } else {
             match data.past.as_ref().filter(|p| p.0 == self.hot.hours) {
@@ -204,7 +207,7 @@ impl Gui {
                     });
                     ui.add_space(10.0);
                     card(ui, "WHO MADE THE HEAT", |ui| {
-                        self.hot.list(ui, groups, view::energy, all * 0.005, &HashMap::new(), busy, &mut stop, &mut ask);
+                        self.hot.list(ui, groups, view::energy, all * 0.005, &HashMap::new(), &mut stop, &mut ask);
                     });
                 }
             }
@@ -213,9 +216,12 @@ impl Gui {
             self.hot.confirm = stop;
         }
         drop(data);
-        if let Some((name, pid, ids)) = ask {
-            self.ask.program(&name, pid, ids);
-            self.set_view(View::Ask);
+        if let Some((name, mut t)) = ask {
+            // A new one: the page has not looked for its reason yet.
+            if t.reason.is_none() && t.cause.owner == "Claude session" {
+                t.reason = Book::default().of(&t.stop, &t.cause.job);
+            }
+            self.hot.talk = Some(super::talk::Talk::about(name, t));
         }
     }
 
@@ -244,10 +250,13 @@ impl Gui {
     }
 }
 
-fn ask_button(ui: &mut Ui, busy: bool) -> bool {
-    ui.add_enabled(!busy, egui::Button::new("Ask Claude").small())
-        .on_hover_text("Asks a copy of the session that started it: why, is it still needed, is there a lighter way. The session itself is not disturbed. Uses your Claude plan, more for a long session.")
-        .clicked()
+fn ask_button(ui: &mut Ui, own: bool) -> bool {
+    let (text, more) = if own {
+        ("Ask Claude", "Measures what inside it takes the power, then asks a copy of the session that started it for the root cause. The session itself is not disturbed. Uses your Claude plan, more for a long session.")
+    } else {
+        ("Ask AI", "Measures what inside it takes the power, then asks your AI for the root cause. Uses your own Claude or Codex plan.")
+    };
+    ui.small_button(text).on_hover_text(more).clicked()
 }
 
 /// "Run the sound checks again · asked 14:02", yellow if nobody may need it.
@@ -268,8 +277,7 @@ fn reason(ui: &mut Ui, w: &Reason) {
 }
 
 impl Hot {
-    #[allow(clippy::too_many_arguments)]
-    fn list(&mut self, ui: &mut Ui, groups: &[Group], unit: impl Fn(f64) -> String, least: f64, reasons: &HashMap<Id, Reason>, busy: bool, stop: &mut Option<(String, Vec<Id>)>, ask: &mut Option<(String, u32, Vec<Id>)>) {
+    fn list(&mut self, ui: &mut Ui, groups: &[Group], unit: impl Fn(f64) -> String, least: f64, reasons: &HashMap<Id, Reason>, stop: &mut Option<(String, Vec<Id>)>, ask: &mut Option<(String, Target)>) {
         let most = groups.first().map_or(1.0, |g| g.amount).max(1e-6);
         // Watts mean something by themselves; the past only compares.
         let color = |x: f64| warm(if self.hours == 0 { x as f32 } else { (x / most) as f32 * 2.0 });
@@ -277,6 +285,11 @@ impl Hot {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(format!("{}{}", why::guessed(g.guess, g.amount), unit(g.amount))).strong().color(color(g.amount)));
+                    if let Some(t) = g.target.as_ref().filter(|t| !t.ids.is_empty()) {
+                        if ask_button(ui, false) {
+                            *ask = Some((g.name.clone(), t.clone()));
+                        }
+                    }
                     muted(ui, &g.note);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(&g.name).strong().size(15.0)).truncate());
@@ -296,9 +309,9 @@ impl Hot {
                         if !p.stop.is_empty() && ui.small_button("Stop…").clicked() {
                             *stop = Some((format!("{} · {}", p.name, g.name), p.stop.clone()));
                         }
-                        if let Some(w) = why {
-                            if ask_button(ui, busy) {
-                                *ask = Some((format!("{} · {}", p.name, g.name), w.pid, p.stop.clone()));
+                        if let Some(t) = p.target.as_ref().filter(|t| !t.ids.is_empty() && p.amount >= least) {
+                            if ask_button(ui, why.is_some() || t.cause.owner == "Claude session") {
+                                *ask = Some((format!("{} · {}", p.name, g.name), Target { reason: why.cloned(), ..t.clone() }));
                             }
                         }
                         ui.label(format!("{}{}", why::guessed(p.guess, p.amount), unit(p.amount)));

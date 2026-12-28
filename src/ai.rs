@@ -5,6 +5,7 @@
 
 use crate::cli::Args;
 use crate::fmt::*;
+use crate::parts::{self, Target};
 use crate::{mcp, paths, sys};
 use serde_json::{json, Value};
 use std::fs;
@@ -246,6 +247,41 @@ fn backend_key(b: Backend) -> &'static str {
     }
 }
 
+/// Text that comes in pieces, printed when a line is complete.
+#[derive(Default)]
+struct Lines {
+    shown: String,
+    part: String,
+}
+
+impl Lines {
+    fn add(&mut self, t: &str) {
+        self.part += t;
+        while let Some(i) = self.part.find('\n') {
+            let l: String = self.part.drain(..=i).collect();
+            self.show(l.trim_end());
+        }
+    }
+
+    fn show(&mut self, l: &str) {
+        if self.shown.is_empty() && !l.is_empty() {
+            println!();
+        }
+        if !(self.shown.is_empty() && l.is_empty()) {
+            println!("{l}");
+            self.shown += l;
+            self.shown.push('\n');
+        }
+    }
+
+    fn end(&mut self) {
+        let l = std::mem::take(&mut self.part);
+        if !l.trim().is_empty() {
+            self.show(l.trim_end());
+        }
+    }
+}
+
 /// Puts one question to Claude or Codex with diskclean attached. Prints each
 /// tool it uses, then the answer. With `resume`, it continues that
 /// conversation, so follow-ups like "and yesterday?" make sense.
@@ -264,24 +300,41 @@ enum Talk<'a> {
     CopyGo(&'a str),
 }
 
-/// Asks the Claude session that started this program why it runs. The answer
-/// comes from a copy without any tools: the session itself does not notice,
-/// and the copy can not do anything.
-fn ask_program(pid: u32, question: &str) -> Result<(), String> {
-    let l = crate::procs::one(pid).ok_or(format!("process {pid} does not run any more"))?;
-    let (report, _) = crate::why::now(std::time::Duration::from_secs(3)).ok_or("could not watch the processes")?;
-    let now = report.now.iter().find(|n| n.stop.iter().any(|i| i.pid == pid && i.start == l.start));
-    let r = crate::reason::of(pid, now.map_or("", |n| &n.cause.job)).ok_or("no Claude session on this Mac tells about this program")?;
-    let cause = now.map_or_else(|| crate::cause::Cause { owner: String::new(), job: l.name(), folder: String::new() }, |n| n.cause.clone());
-    let cost = now.map_or(String::new(), |n| {
-        let more = crate::why::starts(n.browser_starts, n.starts);
-        format!("It takes {:.1} W, {:.1} CPU cores and {} of memory{}.", n.watts, n.cores, size(n.mem), if more.is_empty() { String::new() } else { format!(", with {more} in the last 10 minutes") })
-    });
-    let mut q = crate::reason::question(&cause, &r, &cost, sys::now() - l.start.0);
+/// The root cause of one busy program. First what we measure inside it. Then
+/// the AI: for a program of a Claude session a copy of that session, without
+/// any tools, so the session does not notice and the copy can not do anything.
+/// For others the usual AI with diskclean's tools.
+fn ask_target(t: &Target, question: &str) -> Result<(), String> {
+    let app = std::env::var_os("DISKCLEAN_ASK_IDS").is_some();
+    let v = if t.running() { parts::measure(t, std::time::Duration::from_millis(1500)) } else { Vec::new() };
+    if app {
+        println!("\u{1e}parts {}", serde_json::to_string(&v).unwrap_or_default());
+    } else {
+        println!("{}  {}{}", bold(&t.cause.text()), t.cost(), if t.running() { format!(", for {}", crate::past::span(t.age())) } else { ", it has just ended".into() });
+        for p in v.iter().take(8) {
+            println!("  {}{}{}", pad(&format!("{}{:.2} W", if p.guess { "≈" } else { "" }, p.watts), 10), pad(&format!("{:.2} cores", p.cores), 13), parts::many(p));
+        }
+        println!();
+    }
+    let own = t.reason.as_ref();
+    let mut q = parts::question(t, &v, own.is_none() && mcp::hide_names_file().exists());
     if !question.trim().is_empty() {
         q = format!("{q}\n\nThe user also asks: {question}");
     }
-    talk(&q, "claude", Talk::Copy(&r.session))
+    match own {
+        Some(r) => talk(&q, "claude", Talk::Copy(&r.session)),
+        None => talk(&q, &saved_choice(), Talk::New),
+    }
+}
+
+/// The program that this process belongs to.
+fn target_of(pid: u32) -> Result<Target, String> {
+    let l = crate::procs::one(pid).ok_or(format!("process {pid} does not run any more"))?;
+    let (r, _) = crate::why::now(std::time::Duration::from_secs(3)).ok_or("could not watch the processes")?;
+    let id = crate::cause::Id { pid, start: l.start };
+    let n = r.now.iter().find(|n| n.ids.contains(&id) || n.stop.contains(&id)).ok_or(format!("process {pid} takes next to nothing now"))?;
+    let trouble = r.findings.iter().find(|f| f.stop.contains(&id)).map_or(String::new(), |f| format!("{}. {}", f.text, f.detail));
+    Ok(Target { trouble, reason: crate::reason::Book::default().of(&n.stop, &n.cause.job), ..Target::new(n) })
 }
 
 fn talk(question: &str, choice: &str, how: Talk) -> Result<(), String> {
@@ -305,7 +358,7 @@ fn talk(question: &str, choice: &str, how: Talk) -> Result<(), String> {
         Backend::Claude if copy => {
             // No tools, no hooks, no servers: it can only answer. The log of the
             // copy goes to our folder, not to the user's project.
-            cmd.args(["-p", question, "--safe-mode", "--tools", "", "--strict-mcp-config", "--model", "sonnet", "--output-format", "stream-json", "--verbose"]);
+            cmd.args(["-p", question, "--safe-mode", "--tools", "", "--strict-mcp-config", "--model", "sonnet", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
             match how {
                 Talk::Copy(id) => cmd.args(["--resume", id, "--fork-session"]),
                 Talk::CopyGo(id) => cmd.args(["--resume", id]),
@@ -343,6 +396,8 @@ fn talk(question: &str, choice: &str, how: Talk) -> Result<(), String> {
     let mut answer: Option<String> = None;
     let mut failed: Option<String> = None;
     let mut session: Option<String> = None;
+    // The answer of a copy is shown line by line, as it comes.
+    let mut live = Lines::default();
     for line in BufReader::new(child.stdout.take().ok_or("no output")?).lines().map_while(Result::ok) {
         let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
         if let Some(id) = m["session_id"].as_str().or(m["thread_id"].as_str()) {
@@ -355,6 +410,11 @@ fn talk(question: &str, choice: &str, how: Talk) -> Result<(), String> {
                         if let Some(t) = c["name"].as_str().filter(|_| c["type"] == "tool_use") {
                             println!("{}", dim(&format!("  · {}", step_text(t.trim_start_matches("mcp__diskclean__")))));
                         }
+                    }
+                }
+                Some("stream_event") if copy => {
+                    if let Some(t) = m.pointer("/event/delta/text").and_then(Value::as_str) {
+                        live.add(t);
                     }
                 }
                 Some("result") => {
@@ -382,7 +442,11 @@ fn talk(question: &str, choice: &str, how: Talk) -> Result<(), String> {
     let errs = err_thread.join().unwrap_or_default();
     match (answer, failed) {
         (Some(a), _) if !a.trim().is_empty() => {
-            println!("\n{}", a.trim());
+            if live.shown.is_empty() {
+                println!("\n{}", a.trim());
+            } else {
+                live.end();
+            }
             if let Some(id) = session {
                 if matches!(how, Talk::Copy(_)) {
                     crate::reason::made_copy(&id);
@@ -410,7 +474,11 @@ pub fn ask_cmd(raw: &[String]) -> Result<(), String> {
     let a = Args::parse(raw, &["--with", "--resume", "--program", "--copy"], &["--no-color", "--continue", "-c"])?;
     let q = a.pos.join(" ");
     if a.get("--program").is_some() {
-        return ask_program(a.num("--program", 0)? as u32, &q);
+        return ask_target(&target_of(a.num("--program", 0)? as u32)?, &q);
+    }
+    // From the app, which knows more: the program may have quit meanwhile.
+    if let Some(t) = std::env::var("DISKCLEAN_TARGET").ok().and_then(|t| serde_json::from_str::<Target>(&t).ok()) {
+        return ask_target(&t, &q);
     }
     if q.trim().is_empty() {
         return Err("usage: diskclean ask \"why is my laptop hot?\" [--with claude|codex] [--continue], or: diskclean ask --program PID".into());

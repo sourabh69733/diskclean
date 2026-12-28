@@ -4,6 +4,7 @@ use crate::cause::{Cause, Finding, Id, Now, Report, Tally, MACOS, QUIT, SERVICE}
 use crate::cli::Args;
 use crate::fmt::*;
 use crate::past::span;
+use crate::parts::Target;
 use crate::reason::{Book, Reason};
 use crate::{procs, sys, trace};
 use std::time::Duration;
@@ -71,6 +72,8 @@ pub struct Group {
     pub guess: f64,
     pub note: String,
     pub parts: Vec<Part>,
+    /// To ask about it, if it is one program and has no parts.
+    pub target: Option<Target>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +85,7 @@ pub struct Part {
     /// It opened many browsers or programs.
     pub many: bool,
     pub stop: Vec<Id>,
+    pub target: Option<Target>,
 }
 
 fn group(rows: Vec<(Cause, Part, u64)>) -> Vec<Group> {
@@ -99,6 +103,7 @@ fn group(rows: Vec<(Cause, Part, u64)>) -> Vec<Group> {
         g.amount += p.amount;
         g.guess += p.guess;
         *m += mem;
+        g.target = p.target.clone().filter(|_| alone && g.parts.is_empty());
         if alone && g.parts.is_empty() && (!p.stop.is_empty() || !p.note.is_empty()) || !alone || !g.parts.is_empty() {
             g.parts.push(p);
         }
@@ -120,7 +125,7 @@ pub fn groups_now(list: &[Now]) -> Vec<Group> {
     group(
         list.iter()
             .map(|n| {
-                let part = Part { amount: n.watts as f64, guess: n.guess as f64, note: starts(n.browser_starts, n.starts), many: n.browser_starts > 0 || n.starts >= 300, stop: n.stop.clone(), ..Part::default() };
+                let part = Part { amount: n.watts as f64, guess: n.guess as f64, note: starts(n.browser_starts, n.starts), many: n.browser_starts > 0 || n.starts >= 300, stop: n.stop.clone(), target: Some(Target::new(n)), ..Part::default() };
                 (n.cause.clone(), part, n.mem)
             })
             .collect(),
@@ -182,7 +187,7 @@ fn print_now(r: &Report, watched: bool) {
         }
     }
     if !reasons.is_empty() {
-        println!("\n{}", dim("why: from Claude's own log on this Mac. `diskclean ask --program NUMBER` with the number in [ ] asks the session that started it."));
+        println!("\n{}", dim("why: from Claude's own log on this Mac. `diskclean ask --program NUMBER` with the number in [ ] tells the root cause and asks the session that started it."));
     }
     if !watched {
         println!("\n{}", dim("The menu bar item is not running, so this was only a short look: no history, and nothing known about parents that have quit. `diskclean bar` or the app starts it."));

@@ -6,8 +6,9 @@
 //! log: no AI is asked, nothing leaves the Mac. The command itself is never
 //! shown, it may hold secrets.
 
-use crate::cause::{Cause, Id};
+use crate::cause::Id;
 use crate::procs;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -15,7 +16,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reason {
     /// What Claude called the command: "Run the sound checks again".
     pub what: String,
@@ -36,7 +37,6 @@ pub struct Reason {
 
 impl Reason {
     /// False if the log has no word about the command.
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn told(&self) -> bool {
         self.what != NONE
     }
@@ -333,28 +333,6 @@ impl Book {
         let jobs = r.now.iter().map(|n| (&n.stop, n.cause.job.as_str())).chain(r.findings.iter().map(|f| (&f.stop, "")));
         jobs.filter_map(|(ids, job)| Some((*ids.first()?, self.of(ids, job)?))).collect()
     }
-}
-
-/// What to ask Claude about one of its programs, with what we measured.
-pub fn question(cause: &Cause, r: &Reason, cost: &str, runs: i64) -> String {
-    let q = |s: &str| s.replace(['\n', '"'], " ");
-    format!(
-        "This is diskclean, a monitor on the user's Mac. This is a copy of your session, made only to ask this. You have no tools here: do not go on with the work. \
-         The user sees that a program you started takes power and asks about it.\n\
-         Program: {} (process {}). Runs for {}. {cost}\n\
-         You started it with the command described as \"{}\".{}{}\n\n\
-         Answer the user in plain, short words, plain text, one line each:\n\
-         Why: what it does and what for.\n\
-         Still needed: yes, no or not sure, and until when.\n\
-         Lighter: one real way to make it take less, or \"it is fine\".\n\
-         Say so if this session does not tell. Do not guess.",
-        q(&cause.text()),
-        r.pid,
-        crate::past::span(runs),
-        q(&r.what),
-        if r.unsure { " That is a guess from the log." } else { "" },
-        r.state(crate::sys::now()).map_or(String::new(), |s| format!(" As seen from outside, {s}.")),
-    )
 }
 
 /// Notes a copy of a session that we made, and clears our copies older than
