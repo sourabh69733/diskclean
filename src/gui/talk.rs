@@ -132,9 +132,9 @@ fn answer(ui: &mut Ui, text: &str) {
     }
 }
 
-impl Gui {
+impl super::hot::Hot {
     pub(super) fn talk_modal(&mut self, ctx: &egui::Context) {
-        let Some(t) = &mut self.hot.talk else { return };
+        let Some(t) = &mut self.talk else { return };
         if t.runs.0.elapsed() > Duration::from_secs(1) {
             t.runs = (Instant::now(), t.target.running());
         }
@@ -155,7 +155,8 @@ impl Gui {
                 });
             });
             ui.separator();
-            egui::ScrollArea::vertical().max_height((height - 220.0).max(200.0)).stick_to_bottom(t.turns.len() > 1).show(ui, |ui| {
+            // Always the same height: otherwise the buttons move while the answer comes.
+            egui::ScrollArea::vertical().max_height((height - 220.0).clamp(200.0, 470.0)).auto_shrink([false, false]).stick_to_bottom(t.turns.len() > 1).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for (i, turn) in t.turns.iter().enumerate() {
                     let text = turn.job.out.lock().unwrap().clone();
@@ -196,9 +197,9 @@ impl Gui {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
         if stop {
-            self.hot.confirm = Some((t.name.clone(), t.target.stop.clone()));
-        } else if close || r.should_close() && self.hot.confirm.is_none() {
-            self.hot.talk = None;
+            self.confirm = Some((t.name.clone(), t.target.stop.clone()));
+        } else if close || r.should_close() && self.confirm.is_none() {
+            self.talk = None;
         }
     }
 }
@@ -214,5 +215,50 @@ mod tests {
         assert_eq!(pieces("Root cause: x"), None);
         assert_eq!(titled("Root cause: a: b"), Some(("Root cause", "a: b")));
         assert_eq!((titled("Note: x"), titled("none")), (None, None));
+    }
+    /// The place of this text on the screen.
+    fn find(out: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn stop_in_the_window_asks_and_then_stops() {
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let id = crate::cause::Id { pid: child.id(), start: crate::procs::one(child.id()).unwrap().start };
+        let job = Job { title: String::new(), out: Arc::new(Mutex::new("\u{1e}parts []\nRoot cause: it sleeps\nDo now: stop it\n".into())), done: Arc::new(AtomicBool::new(true)) };
+        let target = Target { ids: vec![id], stop: vec![id], ..Target::default() };
+        let mut hot = super::super::hot::Hot::default();
+        hot.talk = Some(Talk { name: "sleep".into(), target, turns: vec![Turn { q: String::new(), job }], question: String::new(), runs: (Instant::now(), true), waits: false });
+        let ctx = egui::Context::default();
+        let frame = |hot: &mut super::super::hot::Hot, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1240.0, 820.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                hot.talk_modal(ui.ctx());
+                hot.stop_modal(ui.ctx());
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let click = |hot: &mut super::super::hot::Hot, text: &str| {
+            for _ in 0..3 {
+                frame(hot, vec![]);
+            }
+            let pos = find(&frame(hot, vec![]), text).unwrap_or_else(|| panic!("no {text} on the screen"));
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(hot, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(hot, vec![button(false)]);
+            find(&frame(hot, vec![]), "it sleeps").is_some()
+        };
+        assert!(click(&mut hot, "Stop it…"), "the answer stays behind the question");
+        assert!(hot.confirm.is_some() && child.try_wait().unwrap().is_none(), "it asks first");
+        click(&mut hot, "Stop it");
+        assert!(hot.confirm.is_none() && hot.talk.is_some());
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(child.wait().unwrap().signal(), Some(15));
+        click(&mut hot, "Close");
+        assert!(hot.talk.is_none());
     }
 }

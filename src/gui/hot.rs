@@ -47,6 +47,30 @@ impl Default for Hot {
 }
 
 impl Hot {
+    pub(super) fn stop_modal(&mut self, ctx: &egui::Context) {
+        let Some((what, ids)) = self.confirm.clone() else { return };
+        let r = egui::Modal::new(egui::Id::unique("diskclean-stop")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Stop this?");
+            ui.label(RichText::new(&what).strong());
+            ui.label(format!("Sends a normal quit signal to {} process{}. Unsaved work in them is lost.", ids.len(), if ids.len() == 1 { "" } else { "es" }));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Stop it").color(Color32::WHITE)).fill(RED)).clicked() {
+                    let n = why::stop(&ids);
+                    self.done = Some((Instant::now(), if n == 0 { "It had already quit.".into() } else { format!("Asked {n} process{} to quit.", if n == 1 { "" } else { "es" }) }));
+                    self.confirm = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm = None;
+                }
+            });
+        });
+        if r.should_close() {
+            self.confirm = None;
+        }
+    }
+
     pub fn open_modal(&self) -> bool {
         self.confirm.is_some() || self.talk.is_some()
     }
@@ -225,29 +249,6 @@ impl Gui {
         }
     }
 
-    pub(super) fn hot_modal(&mut self, ctx: &egui::Context) {
-        let Some((what, ids)) = self.hot.confirm.clone() else { return };
-        let r = egui::Modal::new(egui::Id::unique("diskclean-stop")).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.heading("Stop this?");
-            ui.label(RichText::new(&what).strong());
-            ui.label(format!("Sends a normal quit signal to {} process{}. Unsaved work in them is lost.", ids.len(), if ids.len() == 1 { "" } else { "es" }));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("Stop it").color(Color32::WHITE)).fill(RED)).clicked() {
-                    let n = why::stop(&ids);
-                    self.hot.done = Some((Instant::now(), if n == 0 { "It had already quit.".into() } else { format!("Asked {n} process{} to quit.", if n == 1 { "" } else { "es" }) }));
-                    self.hot.confirm = None;
-                }
-                if ui.button("Cancel").clicked() {
-                    self.hot.confirm = None;
-                }
-            });
-        });
-        if r.should_close() {
-            self.hot.confirm = None;
-        }
-    }
 }
 
 fn ask_button(ui: &mut Ui, own: bool) -> bool {

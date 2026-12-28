@@ -1763,8 +1763,8 @@ impl Gui {
         self.explorer_modal(ctx);
         self.cleaner_modal(ctx);
         self.images_modal(ctx);
-        self.talk_modal(ctx);
-        self.hot_modal(ctx);
+        self.hot.talk_modal(ctx);
+        self.hot.stop_modal(ctx);
         if self.reload_images && self.job.as_ref().is_none_or(|j| j.done.load(Relaxed)) {
             self.reload_images = false;
             self.images.refresh(ctx);
